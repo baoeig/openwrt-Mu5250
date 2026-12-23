@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run the bundled mitmproxy with the OpenWrt Python 3 interpreter.
+export PYTHONPATH="/usr/lib/mitmproxy/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+export HOME="${HOME:-/etc/mitmproxy}"
+exec /usr/bin/python3 -c 'from mitmproxy.tools.main import mitmdump; mitmdump()' "$@"

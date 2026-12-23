@@ -1,0 +1,23 @@
+{
+	"luci-app-mitmproxy": {
+		"description": "Grant access to the mitmproxy HTTPS capture page",
+		"read": {
+			"file": {
+				"/usr/sbin/mitmproxy-ctl": [ "exec" ]
+			},
+			"ubus": {
+				"uci": [ "get" ]
+			},
+			"uci": [ "mitmproxy" ]
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/mitmproxy-ctl": [ "exec" ]
+			},
+			"ubus": {
+				"uci": [ "set", "commit", "apply" ]
+			},
+			"uci": [ "mitmproxy" ]
+		}
+	}
+}

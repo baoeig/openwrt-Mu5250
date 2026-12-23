@@ -1,0 +1,68 @@
+#!/bin/sh
+# Foreground launcher used by procd.
+
+set -eu
+
+CONFDIR="/etc/mitmproxy"
+FLOWDIR="/tmp/mitmproxy"
+
+uci_get() {
+	uci -q get "mitmproxy.main.$1" 2>/dev/null || true
+}
+
+MODE="$(uci_get mode)"
+PORT="$(uci_get listen_port)"
+HTTPS="$(uci_get https_decrypt)"
+INSECURE="$(uci_get ssl_insecure)"
+MAX_FLOWS="$(uci_get max_flows)"
+
+[ -n "$MODE" ] || MODE="regular"
+[ -n "$PORT" ] || PORT="8088"
+[ -n "$HTTPS" ] || HTTPS="1"
+[ -n "$INSECURE" ] || INSECURE="0"
+[ -n "$MAX_FLOWS" ] || MAX_FLOWS="200"
+
+case "$MODE" in
+	regular|transparent) ;;
+	*) echo "unsupported mode: $MODE" >&2; exit 1 ;;
+esac
+
+case "$PORT" in
+	''|*[!0-9]*) echo "invalid listen_port" >&2; exit 1 ;;
+esac
+
+mkdir -p "$CONFDIR" "$FLOWDIR/flows"
+chmod 700 "$CONFDIR"
+
+LAN_IP="$(uci -q get network.lan.ipaddr 2>/dev/null || true)"
+LAN_IP="${LAN_IP%%/*}"
+LAN_IP="${LAN_IP%% *}"
+[ -n "$LAN_IP" ] || LAN_IP="0.0.0.0"
+
+export MITMPROXY_FLOW_DIR="$FLOWDIR"
+export MITMPROXY_MAX_FLOWS="$MAX_FLOWS"
+export HOME="$CONFDIR"
+
+set -- /usr/bin/mitmdump \
+	--set "confdir=$CONFDIR" \
+	--listen-port "$PORT" \
+	--set flow_detail=0 \
+	--set termlog_verbosity=warn \
+	--set connection_strategy=lazy \
+	-s /usr/lib/mitmproxy/addons/flowlog.py
+
+if [ "$MODE" = "transparent" ]; then
+	set -- "$@" --mode transparent --listen-host 0.0.0.0
+else
+	set -- "$@" --mode regular --listen-host "$LAN_IP"
+fi
+
+if [ "$HTTPS" != "1" ]; then
+	set -- "$@" --ignore-hosts '.*:443$'
+fi
+
+if [ "$INSECURE" = "1" ]; then
+	set -- "$@" --set ssl_insecure=true
+fi
+
+exec "$@"

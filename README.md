@@ -150,6 +150,18 @@ cd openwrt-Mu5250
 
 ---
 
-## 六、开源协议与免责声明
+## 六、可选插件：HTTPS 抓包
+
+`packages/luci-app-mitmproxy` 提供独立的 apk，不打进默认固件。构建前需要先完成本仓库的 OpenWrt 编译：
+
+```bash
+./scripts/build-mitmproxy-apk.sh
+```
+
+产物是 `dist/luci-app-mitmproxy-1.0.0-r1.apk`。安装后在 LuCI 的 **服务 → HTTPS 抓包** 启动代理、下载 CA 证书，并查看经过代理的请求。说明见该目录下的 README。
+
+---
+
+## 七、开源协议与免责声明
 
 本项目基于 **[GNU General Public License v3.0 (GPL-3.0-or-later)](./LICENSE)** 协议开源（仓库内引用的第三方开源组件如 LuCI 模板、`qrcodegen`、`jsQR`（[Apache-2.0](./LICENSES/jsQR-1.4.0.txt)）与 `pycrate`（[LGPL-2.1+](./rootfs-overlay/usr/share/licenses/u60-signaling/pycrate.txt)）保留其各自兼容的开源许可声明）。本项目仅供无线通信与嵌入式 Linux 技术学习研究使用；请严格遵守所在地法律法规使用无线电与通信设备，使用者需自行承担编译、修改与运行本项目所产生的一切风险。

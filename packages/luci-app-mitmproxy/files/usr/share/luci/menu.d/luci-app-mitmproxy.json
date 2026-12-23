@@ -1,0 +1,13 @@
+{
+	"admin/services/mitmproxy": {
+		"title": "HTTPS 抓包",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "mitmproxy/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-mitmproxy" ]
+		}
+	}
+}
