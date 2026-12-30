@@ -2,8 +2,8 @@ name: Sync upstream and build U60 Pro firmware
 
 on:
   schedule:
-    # 08:00 UTC+8 == 00:00 UTC
-    - cron: '0 0 * * *'
+    # 00:00 Asia/Singapore (UTC+8) == 16:00 UTC the previous day
+    - cron: '0 16 * * *'
   workflow_dispatch:
     inputs:
       force_build:
