@@ -1,0 +1,213 @@
+name: Sync upstream and build U60 Pro firmware
+
+on:
+  schedule:
+    # 00:00 Asia/Singapore (UTC+8) == 16:00 UTC the previous day
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Build and publish even if a release for the current upstream commit already exists'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/Jack-bin183/openwrt-Mu5250.git
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    name: Sync upstream and detect changes
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      short_sha: ${{ steps.merge.outputs.short_sha }}
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+      merged_sha: ${{ steps.merge.outputs.merged_sha }}
+      release_tag: ${{ steps.decide.outputs.release_tag }}
+    steps:
+      - name: Check out fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch and merge upstream main
+        id: merge
+        run: |
+          set -euxo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "$UPSTREAM_REPO"
+          git fetch upstream "$UPSTREAM_BRANCH"
+          UPSTREAM_SHA="$(git rev-parse "upstream/$UPSTREAM_BRANCH")"
+          SHORT_SHA="$(git rev-parse --short=7 "upstream/$UPSTREAM_BRANCH")"
+          # Exits 0 with "Already up to date." when upstream is already merged.
+          if ! git merge --no-edit "upstream/$UPSTREAM_BRANCH"; then
+            echo "::error::Merge conflict between fork main and upstream/$UPSTREAM_BRANCH; resolve manually."
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            git push origin main
+          else
+            echo "Fork main already contains upstream/$UPSTREAM_BRANCH; nothing to push."
+          fi
+          {
+            echo "upstream_sha=$UPSTREAM_SHA"
+            echo "short_sha=$SHORT_SHA"
+            echo "merged_sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether to build
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force_build == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          TAG="u60-${{ steps.merge.outputs.short_sha }}"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$FORCE_BUILD" = 'true' ]; then
+              echo "Release $TAG already exists but force_build=true; rebuilding."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Release $TAG already exists for upstream commit ${{ steps.merge.outputs.upstream_sha }}; skipping build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "No release $TAG yet; building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build U60 Pro OpenWrt firmware
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free up runner disk space
+        run: |
+          set -uxo pipefail
+          echo "Disk space before cleanup:"
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/share/swift \
+            /usr/local/lib/node_modules \
+            /usr/local/julia* \
+            /opt/microsoft
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          echo "Disk space after cleanup:"
+          df -h
+
+      - name: Check out merged main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.merged_sha }}
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          # Dependency list from README.md "安装基础编译依赖" (Ubuntu 22.04 / 24.04).
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses5-dev libssl-dev python3 python3-setuptools \
+            python3-pyelftools rsync swig unzip zlib1g-dev file wget curl \
+            xz-utils pkg-config
+
+      - name: Restore OpenWrt download cache
+        uses: actions/cache@v4
+        with:
+          path: build/cache/dl
+          key: openwrt-dl-${{ needs.sync.outputs.short_sha }}
+          restore-keys: |
+            openwrt-dl-
+
+      - name: Build from source
+        run: |
+          set -euo pipefail
+          ./scripts/build-from-source.sh
+          echo "Disk space after build:"
+          df -h
+
+      - name: Verify dist artifacts
+        run: |
+          set -euxo pipefail
+          ls -lh dist/
+          for f in \
+            u60pro-openwrt-25.12.6-universal.tar.gz \
+            u60pro-openwrt-25.12.6-universal.tar.gz.sha256 \
+            u60-install.sh
+          do
+            if [ ! -f "dist/$f" ]; then
+              echo "::error::Expected build artifact dist/$f is missing."
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum -c u60pro-openwrt-25.12.6-universal.tar.gz.sha256)
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+          SHORT_SHA: ${{ needs.sync.outputs.short_sha }}
+          MERGED_SHA: ${{ needs.sync.outputs.merged_sha }}
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM_REPO"
+          git fetch upstream "$UPSTREAM_BRANCH"
+          TARBALL_SHA256="$(cut -d' ' -f1 dist/u60pro-openwrt-25.12.6-universal.tar.gz.sha256)"
+          {
+            echo "Automated build of ZTE U60 Pro (MU5250) OpenWrt 25.12.6 from source."
+            echo
+            echo "- Upstream commit: [\`$UPSTREAM_SHA\`](https://github.com/Jack-bin183/openwrt-Mu5250/commit/$UPSTREAM_SHA)"
+            echo "- Built from fork commit: \`$MERGED_SHA\`"
+            echo "- \`u60pro-openwrt-25.12.6-universal.tar.gz\` SHA256: \`$TARBALL_SHA256\`"
+            echo
+            echo "### Recent upstream commits"
+            echo
+            git log -n 15 --pretty=format:"- \`%h\` %s" "upstream/$UPSTREAM_BRANCH"
+            echo
+            echo
+            echo "### Install"
+            echo
+            echo "See the repository \`README.md\` for installation instructions (\`u60-install.sh\`)."
+          } > release-notes.md
+          ASSETS=(
+            dist/u60pro-openwrt-25.12.6-universal.tar.gz
+            dist/u60pro-openwrt-25.12.6-universal.tar.gz.sha256
+            dist/u60-install.sh
+          )
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "U60 Pro OpenWrt 25.12.6 (upstream $SHORT_SHA)" \
+              --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "$MERGED_SHA" \
+              --title "U60 Pro OpenWrt 25.12.6 (upstream $SHORT_SHA)" \
+              --notes-file release-notes.md \
+              "${ASSETS[@]}"
+          fi
+          echo "Published release $RELEASE_TAG"
