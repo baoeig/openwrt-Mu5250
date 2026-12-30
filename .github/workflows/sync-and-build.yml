@@ -123,6 +123,20 @@ jobs:
           ref: ${{ needs.sync.outputs.merged_sha }}
           fetch-depth: 0
 
+      # Ephemeral, runner-only workspace customizations (nothing is committed,
+      # so the daily upstream merge stays conflict-free): overlays
+      # baoeig/luci-app-u60-updater, writes /etc/u60-updater-version, keeps
+      # ZeroTier/Tailscale state in etc/sysupgrade.conf, stages the verified
+      # baoeig/openwrt-mitmcap-u60pro release .apk files, and enables
+      # zerotier/tailscale/python3 in the workspace copy of the build config.
+      - name: Prepare fork customizations (ephemeral)
+        id: custom
+        env:
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+          SHORT_SHA: ${{ needs.sync.outputs.short_sha }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+        run: ./.github/scripts/prepare-custom-build.sh
+
       - name: Install build dependencies
         run: |
           set -euxo pipefail
@@ -149,6 +163,13 @@ jobs:
           echo "Disk space after build:"
           df -h
 
+      # Installs the verified mitmcap-runtime.apk + luci-app-mitmcap.apk into
+      # the freshly built rootfs with the build's own host apk tool (their
+      # feed dependencies are resolved offline against the rootfs package
+      # database), enables their init scripts, and re-runs the dist packager.
+      - name: Install mitmcap packages into rootfs
+        run: ./.github/scripts/install-custom-apks.sh
+
       - name: Verify dist artifacts
         run: |
           set -euxo pipefail
@@ -172,6 +193,7 @@ jobs:
           UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
           SHORT_SHA: ${{ needs.sync.outputs.short_sha }}
           MERGED_SHA: ${{ needs.sync.outputs.merged_sha }}
+          MITMCAP_TAG: ${{ steps.custom.outputs.mitmcap_tag }}
         run: |
           set -euo pipefail
           git remote add upstream "$UPSTREAM_REPO"
@@ -183,6 +205,13 @@ jobs:
             echo "- Upstream commit: [\`$UPSTREAM_SHA\`](https://github.com/Jack-bin183/openwrt-Mu5250/commit/$UPSTREAM_SHA)"
             echo "- Built from fork commit: \`$MERGED_SHA\`"
             echo "- \`u60pro-openwrt-25.12.6-universal.tar.gz\` SHA256: \`$TARBALL_SHA256\`"
+            echo
+            echo "### Bundled fork customizations"
+            echo
+            echo "- [\`luci-app-u60-updater\`](https://github.com/baoeig/luci-app-u60-updater) rootfs overlay with \`/etc/u60-updater-version\` build metadata"
+            echo "- [\`openwrt-mitmcap-u60pro\`](https://github.com/baoeig/openwrt-mitmcap-u60pro) release \`$MITMCAP_TAG\`: \`mitmcap-runtime\` + \`luci-app-mitmcap\` preinstalled (checksum-verified)"
+            echo "- Official OpenWrt 25.12 packages: \`zerotier\`, \`tailscale\`"
+            echo "- \`/etc/zerotier\`, \`/etc/tailscale\`, \`/var/lib/tailscale\` are listed in \`/etc/sysupgrade.conf\` so VPN node identities survive future upgrades"
             echo
             echo "### Recent upstream commits"
             echo
