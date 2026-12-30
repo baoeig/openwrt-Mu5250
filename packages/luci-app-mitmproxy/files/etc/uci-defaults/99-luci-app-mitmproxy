@@ -1,0 +1,13 @@
+#!/bin/sh
+[ -f /etc/config/mitmproxy ] || cat > /etc/config/mitmproxy <<'EOF'
+config mitmproxy 'main'
+	option enabled '0'
+	option mode 'regular'
+	option listen_port '8088'
+	option https_decrypt '1'
+	option ssl_insecure '0'
+	option max_flows '200'
+EOF
+chmod 600 /etc/config/mitmproxy 2>/dev/null || true
+rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
+exit 0

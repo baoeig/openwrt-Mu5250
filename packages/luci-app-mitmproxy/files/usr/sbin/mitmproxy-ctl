@@ -1,0 +1,292 @@
+#!/usr/bin/python3
+"""Control luci-app-mitmproxy and return JSON for the LuCI page."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CONF = Path("/etc/config/mitmproxy")
+CONFDIR = Path("/etc/mitmproxy")
+FLOWDIR = Path("/tmp/mitmproxy")
+INDEX = FLOWDIR / "index.jsonl"
+DETAIL = FLOWDIR / "flows"
+CA_PEM = CONFDIR / "mitmproxy-ca-cert.pem"
+CA_CER = CONFDIR / "mitmproxy-ca-cert.cer"
+FLOW_ID = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+
+def run(args, check=False):
+    return subprocess.run(args, check=check, text=True, capture_output=True)
+
+
+def uci_get(key, default=""):
+    proc = run(["uci", "-q", "get", f"mitmproxy.main.{key}"])
+    value = proc.stdout.strip()
+    return value if proc.returncode == 0 and value else default
+
+
+def uci_set(key, value):
+    run(["uci", "-q", "set", f"mitmproxy.main.{key}={value}"], check=True)
+
+
+def uci_commit():
+    run(["uci", "-q", "commit", "mitmproxy"], check=True)
+
+
+def emit(payload, code=0):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+    sys.stdout.write("\n")
+    raise SystemExit(code)
+
+
+def fail(message, code=1):
+    emit({"ok": False, "error": message}, code)
+
+
+def pid_running():
+    proc = run(["pidof", "mitmdump"])
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().split()[0]
+    # The wrapper execs python3, so the process name may be python3.
+    proc = run(["pgrep", "-f", "/usr/libexec/mitmproxy-run"])
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().split()[0]
+    proc = run(["pgrep", "-f", "mitmproxy.tools.main import mitmdump"])
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().split()[0]
+    return ""
+
+
+def openclash_running():
+    for name in ("clash", "mihomo", "openclash"):
+        proc = run(["pidof", name])
+        if proc.returncode == 0 and proc.stdout.strip():
+            return True
+    return Path("/etc/init.d/openclash").exists() and run(["pidof", "clash"]).returncode == 0
+
+
+def lan_ip():
+    value = uci_get_raw("network.lan.ipaddr", "192.168.1.1")
+    return value.split("/")[0].split()[0]
+
+
+def uci_get_raw(path, default=""):
+    proc = run(["uci", "-q", "get", path])
+    value = proc.stdout.strip()
+    return value if proc.returncode == 0 and value else default
+
+
+def ca_fingerprint():
+    if not CA_PEM.exists():
+        return ""
+    import base64
+    import hashlib
+
+    lines = [
+        line.strip()
+        for line in CA_PEM.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("-")
+    ]
+    if not lines:
+        return ""
+    digest = hashlib.sha256(base64.b64decode("".join(lines))).hexdigest().upper()
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
+
+
+def flow_count():
+    if not INDEX.exists():
+        return 0
+    return sum(1 for line in INDEX.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
+def status():
+    mode = uci_get("mode", "regular")
+    port = uci_get("listen_port", "8088")
+    host = "0.0.0.0" if mode == "transparent" else lan_ip()
+    pid = pid_running()
+    emit(
+        {
+            "ok": True,
+            "enabled": uci_get("enabled", "0") == "1",
+            "running": bool(pid),
+            "pid": pid,
+            "mode": mode,
+            "listen_host": host,
+            "listen_port": int(port) if str(port).isdigit() else 8088,
+            "https_decrypt": uci_get("https_decrypt", "1") == "1",
+            "ssl_insecure": uci_get("ssl_insecure", "0") == "1",
+            "max_flows": int(uci_get("max_flows", "200") or 200),
+            "flow_count": flow_count(),
+            "ca_ready": CA_PEM.exists(),
+            "ca_fingerprint": ca_fingerprint(),
+            "openclash": openclash_running(),
+            "proxy": f"{lan_ip()}:{port}",
+        }
+    )
+
+
+def validate_port(value):
+    if not str(value).isdigit():
+        fail("监听端口必须是数字")
+    port = int(value)
+    if port < 1024 or port > 65535:
+        fail("监听端口需在 1024 到 65535 之间")
+    if port in (80, 443, 22):
+        fail("监听端口不能占用 22、80 或 443")
+    return str(port)
+
+
+def apply_config(args):
+    # apply mode port https_decrypt ssl_insecure
+    if len(args) != 4:
+        fail("apply 需要 mode port https_decrypt ssl_insecure")
+    mode, port, https_decrypt, ssl_insecure = args
+    if mode not in ("regular", "transparent"):
+        fail("模式只能是 regular 或 transparent")
+    port = validate_port(port)
+    if https_decrypt not in ("0", "1") or ssl_insecure not in ("0", "1"):
+        fail("开关值只能是 0 或 1")
+    if not CONF.exists():
+        CONF.write_text(
+            "config mitmproxy 'main'\n\toption enabled '0'\n",
+            encoding="utf-8",
+        )
+    uci_set("mode", mode)
+    uci_set("listen_port", port)
+    uci_set("https_decrypt", https_decrypt)
+    uci_set("ssl_insecure", ssl_insecure)
+    uci_commit()
+    if uci_get("enabled", "0") == "1":
+        restart_service()
+    status()
+
+
+def wait_ready(timeout=90):
+    deadline = time.time() + timeout
+    port = uci_get("listen_port", "8088")
+    while time.time() < deadline:
+        if pid_running() and CA_PEM.exists():
+            proc = run(["netstat", "-lnt"])
+            if f":{port} " in proc.stdout or proc.returncode != 0:
+                return True
+        time.sleep(0.4)
+    return bool(pid_running())
+
+
+def start_service():
+    uci_set("enabled", "1")
+    uci_commit()
+    proc = run(["/etc/init.d/mitmproxy", "restart"])
+    if proc.returncode != 0:
+        fail(proc.stderr.strip() or "启动失败")
+    if not wait_ready():
+        log = run(["logread", "-e", "mitmproxy"])
+        fail((log.stdout or "mitmproxy 未能在预期时间内启动")[-500:])
+    status()
+
+
+def stop_service():
+    uci_set("enabled", "0")
+    uci_commit()
+    run(["/etc/init.d/mitmproxy", "stop"])
+    run(["/usr/libexec/mitmproxy-nft.sh", "clean"])
+    status()
+
+
+def restart_service():
+    run(["/etc/init.d/mitmproxy", "restart"])
+    if uci_get("enabled", "0") == "1" and not wait_ready():
+        fail("重启后 mitmproxy 未就绪")
+
+
+def read_flows():
+    rows = []
+    if INDEX.exists():
+        for line in INDEX.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    rows.reverse()
+    emit({"ok": True, "flows": rows})
+
+
+def read_flow(flow_id):
+    if not FLOW_ID.match(flow_id):
+        fail("无效的记录编号")
+    path = DETAIL / f"{flow_id}.json"
+    if not path.exists():
+        fail("记录不存在或已被轮转")
+    try:
+        detail = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        fail("记录损坏")
+    emit({"ok": True, "flow": detail})
+
+
+def clear_flows():
+    if INDEX.exists():
+        INDEX.unlink()
+    if DETAIL.exists():
+        for path in DETAIL.glob("*.json"):
+            path.unlink()
+    emit({"ok": True, "cleared": True})
+
+
+def read_ca():
+    if not CA_PEM.exists():
+        fail("证书尚未生成，请先启动一次代理")
+    emit(
+        {
+            "ok": True,
+            "pem": CA_PEM.read_text(encoding="utf-8"),
+            "fingerprint": ca_fingerprint(),
+            "cer_available": CA_CER.exists(),
+        }
+    )
+
+
+def main(argv):
+    if len(argv) < 2:
+        fail("usage: mitmproxy-ctl status|start|stop|restart|apply|flows|flow|clear|ca")
+    cmd = argv[1]
+    if cmd == "status":
+        status()
+    if cmd == "start":
+        start_service()
+    if cmd == "stop":
+        stop_service()
+    if cmd == "restart":
+        restart_service()
+        status()
+    if cmd == "apply":
+        apply_config(argv[2:])
+    if cmd == "flows":
+        read_flows()
+    if cmd == "flow":
+        if len(argv) != 3:
+            fail("flow 需要记录编号")
+        read_flow(argv[2])
+    if cmd == "clear":
+        clear_flows()
+    if cmd == "ca":
+        read_ca()
+    fail(f"未知命令: {cmd}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - CLI must always return JSON
+        fail(str(exc))
