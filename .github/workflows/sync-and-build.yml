@@ -97,7 +97,7 @@ jobs:
     steps:
       - name: Free up runner disk space
         run: |
-          set -uxo pipefail
+          set -euxo pipefail
           echo "Disk space before cleanup:"
           df -h
           sudo rm -rf \
@@ -116,6 +116,16 @@ jobs:
           sudo apt-get clean
           echo "Disk space after cleanup:"
           df -h
+          avail_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
+          echo "Root filesystem available: ${avail_kb} KiB"
+          # Full OpenWrt + toolchain + ccache/dl caches need well under the
+          # ~117 GiB left after cleanup on ubuntu-24.04 (Run #8). Fail fast
+          # if a runner image change leaves too little space for an 85-minute
+          # compile.
+          if [ "$avail_kb" -lt 41943040 ]; then
+            echo "::error::Need at least 40 GiB free after cleanup; only ${avail_kb} KiB available."
+            exit 1
+          fi
 
       - name: Check out merged main
         uses: actions/checkout@v4
@@ -153,6 +163,19 @@ jobs:
         id: cachekeys
         run: ./.github/scripts/openwrt-ci-cache.sh emit-keys
 
+      # CRITICAL: restore toolchain paths only AFTER prepare-custom-build.sh
+      # has cloned OpenWrt. Restoring staging_dir/build_dir first would create
+      # build/work/openwrt/ without .git, and git clone would fail because the
+      # destination exists and is not empty.
+      - name: Ensure OpenWrt tree exists before cache restore
+        run: |
+          set -euo pipefail
+          if [ ! -d build/work/openwrt/.git ]; then
+            echo "::error::OpenWrt git checkout is missing at build/work/openwrt; refuse to restore caches into a non-clone."
+            exit 1
+          fi
+          mkdir -p build/cache/dl build/cache/ccache build/work/openwrt/tmp
+
       # OpenWrt 25.12.6 ignores the environment DL_DIR exported by
       # scripts/build-from-source.sh; prepare-custom-build.sh sets
       # CONFIG_DOWNLOAD_FOLDER to this directory so the cache is used.
@@ -170,6 +193,8 @@ jobs:
       # Host tools + cross toolchain. Restoring staging_dir alone is not
       # enough: OpenWrt stampfile()/timestamp.pl rebuild unless stamps are
       # newer than tools/ and toolchain/. refresh-stamps below fixes mtimes.
+      # Cold cache (first run after this workflow landed): restore is a no-op
+      # and refresh-stamps reports that host tools/toolchain will compile.
       - name: Restore OpenWrt host tools and toolchain cache
         id: toolchain-cache
         uses: actions/cache/restore@v4
@@ -209,8 +234,32 @@ jobs:
           df -h
           ./.github/scripts/openwrt-ci-cache.sh report
 
+      # Cache saves must never discard a successful 85-minute compile.
+      # actions/cache/save fails if a path is missing, the 10 GB repo cache
+      # budget is exhausted, or the key already exists. continue-on-error
+      # keeps install/verify/release running.
+      - name: Ensure cache directories exist before save
+        if: success()
+        run: |
+          set -euo pipefail
+          # Only ensure the download/ccache dirs. Do not mkdir empty toolchain
+          # paths: saving an empty staging_dir under the toolchain key would
+          # poison the next restore.
+          mkdir -p build/cache/dl build/cache/ccache
+          for p in \
+            build/work/openwrt/staging_dir/host \
+            build/work/openwrt/staging_dir/toolchain-aarch64_generic_gcc-14.3.0_musl \
+            build/work/openwrt/build_dir/host \
+            build/work/openwrt/build_dir/toolchain-aarch64_generic_gcc-14.3.0_musl
+          do
+            if [ ! -d "$p" ]; then
+              echo "::warning::Toolchain cache path missing after build: $p"
+            fi
+          done
+
       - name: Save OpenWrt download cache
         if: success() && steps.dl-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/cache/dl
@@ -218,6 +267,7 @@ jobs:
 
       - name: Save OpenWrt host tools and toolchain cache
         if: success() && steps.toolchain-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
@@ -230,6 +280,7 @@ jobs:
 
       - name: Save OpenWrt ccache
         if: success()
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/cache/ccache
@@ -258,6 +309,8 @@ jobs:
             fi
           done
           (cd dist && sha256sum -c u60pro-openwrt-25.12.6-universal.tar.gz.sha256)
+          DIST_TAR=dist/u60pro-openwrt-25.12.6-universal.tar.gz \
+            VERIFY_DIST_ONLY=1 ./.github/scripts/install-custom-apks.sh
 
       - name: Publish GitHub release
         env:
@@ -271,7 +324,15 @@ jobs:
           set -euo pipefail
           git remote add upstream "$UPSTREAM_REPO"
           git fetch upstream "$UPSTREAM_BRANCH"
-          TARBALL_SHA256="$(cut -d' ' -f1 dist/u60pro-openwrt-25.12.6-universal.tar.gz.sha256)"
+          TARBALL_SHA256="$(awk 'NF {print $1; exit}' dist/u60pro-openwrt-25.12.6-universal.tar.gz.sha256)"
+          if [ -z "$TARBALL_SHA256" ]; then
+            echo "::error::Could not read SHA256 from dist/u60pro-openwrt-25.12.6-universal.tar.gz.sha256"
+            exit 1
+          fi
+          if [ -z "${MITMCAP_TAG:-}" ]; then
+            echo "::error::MITMCAP_TAG output from prepare-custom-build.sh is empty."
+            exit 1
+          fi
           {
             echo "Automated build of ZTE U60 Pro (MU5250) OpenWrt 25.12.6 from source."
             echo

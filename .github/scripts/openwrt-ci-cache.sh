@@ -51,6 +51,9 @@ OPENWRT_TAG="${OPENWRT_TAG:-v25.12.6}"
 CONFIG_FILE="${CONFIG_FILE:-$REPO_ROOT/configs/u60-b31-stage5.config}"
 DL_CACHE_DIR="${DL_CACHE_DIR:-$REPO_ROOT/build/cache/dl}"
 CCACHE_CACHE_DIR="${CCACHE_CACHE_DIR:-$REPO_ROOT/build/cache/ccache}"
+mkdir -p "$DL_CACHE_DIR" "$CCACHE_CACHE_DIR"
+DL_CACHE_DIR="$(cd "$DL_CACHE_DIR" && pwd)"
+CCACHE_CACHE_DIR="$(cd "$CCACHE_CACHE_DIR" && pwd)"
 
 # Keep in sync with configs/u60-b31-stage5.config (armsr/armv8, aarch64_generic, musl).
 TOOLCHAIN_DIR_NAME="${TOOLCHAIN_DIR_NAME:-toolchain-aarch64_generic_gcc-14.3.0_musl}"
@@ -211,6 +214,13 @@ cmd_refresh_stamps() {
     now="$(date +%Y%m%d%H%M.%S)"
     echo "Refreshing OpenWrt empty stamp files to $now"
 
+    # Cold cache: prepare-custom-build.sh cloned the tree, but staging_dir /
+    # build_dir / tmp do not exist yet. Create tmp so later OpenWrt steps and
+    # cache-save paths have a place to land; missing stamp dirs are skipped.
+    if [ ! -d "$OPENWRT_DIR/.git" ] && [ ! -f "$OPENWRT_DIR/Makefile" ]; then
+        echo "ERROR: OpenWrt tree is missing at $OPENWRT_DIR; clone it before restoring caches." >&2
+        exit 1
+    fi
     mkdir -p "$OPENWRT_DIR/tmp"
     if [ -f "$OPENWRT_DIR/tmp/.build" ]; then
         touch -t "$now" "$OPENWRT_DIR/tmp/.build"
@@ -230,7 +240,10 @@ cmd_refresh_stamps() {
     fi
 
     local tools_stamp toolchain_stamp gcc_stamp
-    tools_stamp="$(find "$OPENWRT_DIR/staging_dir/host/stamp" -maxdepth 1 -type f -name '.tools_compile_*' 2>/dev/null | head -n 1 || true)"
+    tools_stamp=""
+    if [ -d "$OPENWRT_DIR/staging_dir/host/stamp" ]; then
+        tools_stamp="$(find "$OPENWRT_DIR/staging_dir/host/stamp" -maxdepth 1 -type f -name '.tools_compile_*' -print -quit 2>/dev/null || true)"
+    fi
     toolchain_stamp="$OPENWRT_DIR/staging_dir/$TOOLCHAIN_DIR_NAME/stamp/.toolchain_compile"
     gcc_stamp="$OPENWRT_DIR/staging_dir/$TOOLCHAIN_DIR_NAME/stamp/.gcc_final_installed"
 
