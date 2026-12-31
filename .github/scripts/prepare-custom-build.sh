@@ -9,20 +9,25 @@
 # What it does:
 #   1. Overlays https://github.com/baoeig/luci-app-u60-updater rootfs-overlay/.
 #   2. Writes rootfs-overlay/etc/u60-updater-version build metadata.
-#   3. Ensures ZeroTier/Tailscale state dirs are listed in
-#      rootfs-overlay/etc/sysupgrade.conf (deduplicated) so u60-install.sh
-#      preserves node identities across upgrades.
-#   4. Stages a first-boot uci-defaults script replicating luci-app-mitmcap's
-#      on-device post-install (user/group + UCI defaults), which the package
-#      itself skips when installed offline into an image rootfs.
+#   3. Ensures ZeroTier/Tailscale state paths are listed in
+#      rootfs-overlay/etc/sysupgrade.conf (deduplicated) so a fresh install
+#      records them for later upgrades.
+#   4. Stages first-boot uci-defaults scripts:
+#        - luci-app-mitmcap on-device post-install replica
+#        - durable re-apply of the VPN keep-list, plus a one-shot restore of
+#          VPN identity files from the U60 A/B rollback slot when
+#          u60-install.sh copied an older /etc/sysupgrade.conf over the image
 #   5. Downloads and checksum-verifies the latest baoeig/openwrt-mitmcap-u60pro
 #      release .apk files into build/custom-apks/ (fail fast, before the long
 #      OpenWrt compile). They are installed into the rootfs afterwards by
 #      .github/scripts/install-custom-apks.sh.
-#   6. Enables extra official OpenWrt 25.12 packages in the workspace copy of
-#      configs/u60-b31-stage5.config: zerotier, tailscale, and python3 (the
-#      feed dependency declared by mitmcap-runtime.apk; its other dependency
-#      libgcc1 plus luci-app-mitmcap's firewall4/luci-base are already =y).
+#   6. Pre-seeds the OpenWrt tree that build-from-source.sh will reuse, and
+#      drops a pinned, patched ImmortalWrt luci-app-zerotier into package/.
+#      Official OpenWrt 25.12 LuCI already ships luci-app-tailscale-community.
+#   7. Enables extra packages in the workspace copy of
+#      configs/u60-b31-stage5.config: zerotier, tailscale, python3,
+#      luci-app-zerotier, luci-i18n-zerotier-zh-cn,
+#      luci-app-tailscale-community, luci-i18n-tailscale-community-zh-cn.
 #
 # Required environment: UPSTREAM_SHA, SHORT_SHA, RELEASE_TAG.
 # ==============================================================================
@@ -41,6 +46,25 @@ MITMCAP_DL_BASE="https://github.com/$MITMCAP_REPO/releases/latest/download"
 APK_DIR="$REPO_ROOT/build/custom-apks"
 CONFIG_FILE="$REPO_ROOT/configs/u60-b31-stage5.config"
 
+# Same defaults as scripts/build-from-source.sh so the pre-seeded tree is reused.
+if [ -z "${WORK_DIR:-}" ]; then
+    case "$REPO_ROOT" in
+        *[[:space:]]*) WORK_DIR="${HOME:-/tmp}/.cache/u60-openwrt-work" ;;
+        *) WORK_DIR="$REPO_ROOT/build/work" ;;
+    esac
+fi
+OPENWRT_DIR="${OPENWRT_DIR:-$WORK_DIR/openwrt}"
+OPENWRT_TAG="${OPENWRT_TAG:-v25.12.6}"
+
+# ImmortalWrt luci-app-zerotier, pinned to the commit inspected for this change.
+# Official OpenWrt 25.12 LuCI has no luci-app-zerotier.
+ZEROTIER_LUCI_REPO="${ZEROTIER_LUCI_REPO:-https://github.com/immortalwrt/luci.git}"
+ZEROTIER_LUCI_COMMIT="d350e7c51abb1a82488bc9c90ba65e4c5604e8b9"
+ZEROTIER_LUCI_PATCH="$REPO_ROOT/.github/patches/luci-app-zerotier-official-init-compat.patch"
+ZEROTIER_LUCI_PATCH_SHA256="2b66d547ff353069410516fe5846dde933b30ef050f45a83aef7be24ccb71786"
+
+VPN_KEEP_PATHS="/etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale"
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -48,7 +72,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 # 1. Overlay baoeig/luci-app-u60-updater rootfs-overlay/. (cp -a keeps modes,
 #    executable bits and symlinks).
 # ------------------------------------------------------------------------------
-echo "==> [1/6] Injecting luci-app-u60-updater rootfs overlay"
+echo "==> [1/7] Injecting luci-app-u60-updater rootfs overlay"
 git clone --depth 1 "$U60_UPDATER_REPO" "$TMP_DIR/u60-updater"
 if [ -d "$TMP_DIR/u60-updater/rootfs-overlay" ]; then
     cp -a "$TMP_DIR/u60-updater/rootfs-overlay/." "$REPO_ROOT/rootfs-overlay/"
@@ -62,7 +86,7 @@ fi
 # ------------------------------------------------------------------------------
 # 2. Build metadata consumed by luci-app-u60-updater.
 # ------------------------------------------------------------------------------
-echo "==> [2/6] Writing rootfs-overlay/etc/u60-updater-version"
+echo "==> [2/7] Writing rootfs-overlay/etc/u60-updater-version"
 BUILD_TIME="$(TZ=Asia/Singapore date --iso-8601=seconds)"
 {
     echo "UPSTREAM_SHA=$UPSTREAM_SHA"
@@ -75,10 +99,14 @@ cat "$REPO_ROOT/rootfs-overlay/etc/u60-updater-version"
 # ------------------------------------------------------------------------------
 # 3. Preserve ZeroTier/Tailscale node identities across sysupgrades:
 #    u60-install.sh copies every path listed in the old root's
-#    /etc/sysupgrade.conf into the new root.
+#    /etc/sysupgrade.conf into the new root. Official zerotier stores the
+#    node secret in UCI (/etc/config/zerotier); official tailscale stores
+#    node state in /etc/tailscale/tailscaled.state. The extra UCI paths keep
+#    the enabled flag and network membership across upgrades as well.
 # ------------------------------------------------------------------------------
-echo "==> [3/6] Ensuring VPN state dirs are listed in etc/sysupgrade.conf"
+echo "==> [3/7] Ensuring VPN state paths are listed in etc/sysupgrade.conf"
 SYSUPGRADE_CONF="$REPO_ROOT/rootfs-overlay/etc/sysupgrade.conf"
+mkdir -p "$(dirname "$SYSUPGRADE_CONF")"
 if [ ! -f "$SYSUPGRADE_CONF" ]; then
     {
         echo "## This file contains files and directories that should"
@@ -87,7 +115,7 @@ if [ ! -f "$SYSUPGRADE_CONF" ]; then
 fi
 # Guarantee the file ends with a newline before appending.
 [ -z "$(tail -c 1 "$SYSUPGRADE_CONF")" ] || echo >> "$SYSUPGRADE_CONF"
-for keep_path in /etc/zerotier /etc/tailscale /var/lib/tailscale; do
+for keep_path in $VPN_KEEP_PATHS; do
     if ! grep -qxF "$keep_path" "$SYSUPGRADE_CONF"; then
         echo "$keep_path" >> "$SYSUPGRADE_CONF"
     fi
@@ -95,15 +123,18 @@ done
 cat "$SYSUPGRADE_CONF"
 
 # ------------------------------------------------------------------------------
-# 4. First-boot replica of luci-app-mitmcap's on-device post-install script.
-#    The packaged post-install starts with `[ -n "${IPKG_INSTROOT}" ] && exit 0`
-#    so it intentionally does nothing when the .apk is installed offline into
-#    an image rootfs; the service account and UCI defaults must therefore be
-#    created on the device. /etc/init.d/boot sources and then deletes every
-#    file in /etc/uci-defaults/ on first boot.
+# 4. First-boot uci-defaults. /etc/init.d/boot sources and then deletes every
+#    file in /etc/uci-defaults/ on first boot (START=10, before tailscale 80
+#    and zerotier 90).
 # ------------------------------------------------------------------------------
-echo "==> [4/6] Staging first-boot uci-defaults for mitmcap"
+echo "==> [4/7] Staging first-boot uci-defaults scripts"
 mkdir -p "$REPO_ROOT/rootfs-overlay/etc/uci-defaults"
+
+# 4a. Replica of luci-app-mitmcap's on-device post-install script.
+#     The packaged post-install starts with `[ -n "${IPKG_INSTROOT}" ] && exit 0`
+#     so it intentionally does nothing when the .apk is installed offline into
+#     an image rootfs; the service account and UCI defaults must therefore be
+#     created on the device.
 cat > "$REPO_ROOT/rootfs-overlay/etc/uci-defaults/99-u60-mitmcap-firstboot" <<'EOF'
 #!/bin/sh
 # Ephemeral fork customization (baoeig/openwrt-Mu5250 CI): replicates the
@@ -123,10 +154,92 @@ user_exists mitmcap || user_add mitmcap '' "$(grep '^mitmcap:' /etc/group | cut 
 exit 0
 EOF
 
+# 4b. Durable VPN keep-list + one-shot identity restore.
+#     u60-install.sh copies the OLD slot's /etc/sysupgrade.conf over the new
+#     image, then preserves only the paths listed in that OLD file. After the
+#     first boot of this firmware the keep-list is rewritten, so later
+#     upgrades preserve state. If this boot is the upgrade that lost the
+#     keep-list, the previous A/B slot is still mounted at
+#     /data/openwrt-custom (previous_rootfs) and identities are copied back
+#     when the new root still has factory-empty VPN state. A --reset-config
+#     install keeps the image keep-list, so this restore is skipped.
+cat > "$REPO_ROOT/rootfs-overlay/etc/uci-defaults/98-u60-vpn-sysupgrade-keep" <<'EOF'
+#!/bin/sh
+# Ephemeral fork customization (baoeig/openwrt-Mu5250 CI): keep ZeroTier and
+# Tailscale identities across u60-install.sh upgrades. BusyBox ash compatible.
+
+keep_paths="/etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale"
+conf="/etc/sysupgrade.conf"
+prev_file="/data/openwrt-custom/state/previous_rootfs"
+
+missing_keep=0
+if [ ! -f "$conf" ]; then
+	missing_keep=1
+else
+	for keep_path in $keep_paths; do
+		grep -qxF "$keep_path" "$conf" || missing_keep=1
+	done
+fi
+
+# Restore identities from the rollback slot only when the keep-list was lost
+# (upgrade from a firmware whose sysupgrade.conf lacked these paths) and the
+# new root has not already received them.
+if [ "$missing_keep" -eq 1 ] && [ -f "$prev_file" ]; then
+	prev="$(cat "$prev_file" 2>/dev/null || true)"
+	case "$prev" in
+		/data/openwrt-custom/versions/*)
+			if [ -d "$prev" ] && [ "$prev" != "/" ]; then
+				# ZeroTier node secret lives in UCI on official OpenWrt.
+				if [ -f "$prev/etc/config/zerotier" ]; then
+					new_secret="$(uci -q get zerotier.global.secret 2>/dev/null || true)"
+					old_secret="$(uci -c "$prev/etc/config" -q get zerotier.global.secret 2>/dev/null || true)"
+					if [ -z "$new_secret" ] && [ -n "$old_secret" ]; then
+						cp -pf "$prev/etc/config/zerotier" /etc/config/zerotier
+					fi
+				fi
+				if [ -d "$prev/etc/zerotier" ] && [ ! -d /etc/zerotier ]; then
+					mkdir -p /etc/zerotier
+					cp -prf "$prev/etc/zerotier/." /etc/zerotier/
+				fi
+				# Tailscale node state. Official default is /etc/tailscale/tailscaled.state.
+				if [ -f "$prev/etc/config/tailscale" ] && [ ! -f /etc/tailscale/tailscaled.state ] && [ ! -f /var/lib/tailscale/tailscaled.state ]; then
+					cp -pf "$prev/etc/config/tailscale" /etc/config/tailscale
+				fi
+				if [ -d "$prev/etc/tailscale" ] && [ ! -f /etc/tailscale/tailscaled.state ]; then
+					mkdir -p /etc/tailscale
+					cp -prf "$prev/etc/tailscale/." /etc/tailscale/
+				fi
+				if [ -d "$prev/var/lib/tailscale" ] && [ ! -d /var/lib/tailscale ]; then
+					mkdir -p /var/lib/tailscale
+					cp -prf "$prev/var/lib/tailscale/." /var/lib/tailscale/
+				fi
+			fi
+			;;
+	esac
+fi
+
+if [ ! -f "$conf" ]; then
+	{
+		echo "## This file contains files and directories that should"
+		echo "## be preserved during an upgrade."
+	} > "$conf"
+fi
+# BusyBox command substitution strips trailing newlines, so an empty result
+# from tail -c 1 means the file already ends with a newline (or is empty).
+if [ -s "$conf" ] && [ -n "$(tail -c 1 "$conf")" ]; then
+	echo >> "$conf"
+fi
+for keep_path in $keep_paths; do
+	grep -qxF "$keep_path" "$conf" || echo "$keep_path" >> "$conf"
+done
+
+exit 0
+EOF
+
 # ------------------------------------------------------------------------------
 # 5. Download + verify the latest mitmcap release packages (fail fast).
 # ------------------------------------------------------------------------------
-echo "==> [5/6] Downloading latest $MITMCAP_REPO release .apk files"
+echo "==> [5/7] Downloading latest $MITMCAP_REPO release .apk files"
 mkdir -p "$APK_DIR"
 for f in mitmcap-runtime.apk luci-app-mitmcap.apk SHA256SUMS; do
     curl --fail --location --silent --show-error \
@@ -148,11 +261,72 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 6. Enable extra official OpenWrt 25.12 packages in the workspace config.
-#    scripts/build-from-source.sh copies this file to .config and runs
-#    `make defconfig`, which auto-selects their feed dependencies.
+# 6. Pre-seed the OpenWrt tree and stage pinned luci-app-zerotier.
+#    build-from-source.sh clones OpenWrt only when $OPENWRT_DIR/.git is absent,
+#    then runs feeds update/install, copies the config, and runs make defconfig.
+#    The LuCI app must already sit in package/ before defconfig, otherwise
+#    CONFIG_PACKAGE_luci-app-zerotier is dropped as an unknown symbol.
 # ------------------------------------------------------------------------------
-echo "==> [6/6] Enabling zerotier/tailscale/python3 in $(basename "$CONFIG_FILE")"
+echo "==> [6/7] Staging pinned luci-app-zerotier into the OpenWrt package tree"
+if [ ! -f "$ZEROTIER_LUCI_PATCH" ]; then
+    echo "ERROR: missing $ZEROTIER_LUCI_PATCH" >&2
+    exit 1
+fi
+echo "$ZEROTIER_LUCI_PATCH_SHA256  $ZEROTIER_LUCI_PATCH" | sha256sum -c -
+
+if [ ! -d "$OPENWRT_DIR/.git" ]; then
+    mkdir -p "$(dirname "$OPENWRT_DIR")"
+    git clone --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git "$OPENWRT_DIR"
+fi
+
+git clone --filter=blob:none --sparse --no-checkout "$ZEROTIER_LUCI_REPO" "$TMP_DIR/immortalwrt-luci"
+git -C "$TMP_DIR/immortalwrt-luci" sparse-checkout set applications/luci-app-zerotier
+git -C "$TMP_DIR/immortalwrt-luci" fetch --depth 1 origin "$ZEROTIER_LUCI_COMMIT"
+git -C "$TMP_DIR/immortalwrt-luci" checkout --detach "$ZEROTIER_LUCI_COMMIT"
+got_commit="$(git -C "$TMP_DIR/immortalwrt-luci" rev-parse HEAD)"
+if [ "$got_commit" != "$ZEROTIER_LUCI_COMMIT" ]; then
+    echo "ERROR: luci-app-zerotier commit mismatch: got $got_commit" >&2
+    exit 1
+fi
+
+ZT_APP_SRC="$TMP_DIR/immortalwrt-luci/applications/luci-app-zerotier"
+for req in \
+    Makefile \
+    htdocs/luci-static/resources/view/zerotier/config.js \
+    htdocs/luci-static/resources/view/zerotier/interface.js \
+    root/usr/share/luci/menu.d/luci-app-zerotier.json \
+    root/usr/share/rpcd/acl.d/luci-app-zerotier.json \
+    root/etc/uci-defaults/40_luci-zerotier \
+    po/zh_Hans/zerotier.po
+do
+    if [ ! -f "$ZT_APP_SRC/$req" ]; then
+        echo "ERROR: pinned luci-app-zerotier is missing $req" >&2
+        exit 1
+    fi
+done
+
+# Patch a copy: Makefile include path for package/, and drop ImmortalWrt-only
+# firewall / per-network enable options that the official zerotier init ignores.
+cp -a "$ZT_APP_SRC" "$TMP_DIR/luci-app-zerotier"
+patch -p1 -d "$TMP_DIR/luci-app-zerotier" --fuzz=0 < "$ZEROTIER_LUCI_PATCH"
+luci_mk_include="include \$(TOPDIR)/feeds/luci/luci.mk"
+grep -Fq "$luci_mk_include" "$TMP_DIR/luci-app-zerotier/Makefile"
+if grep -q 'fw_allow_input' "$TMP_DIR/luci-app-zerotier/htdocs/luci-static/resources/view/zerotier/config.js"; then
+    echo "ERROR: luci-app-zerotier patch did not remove ImmortalWrt firewall options" >&2
+    exit 1
+fi
+
+rm -rf "$OPENWRT_DIR/package/luci-app-zerotier"
+mkdir -p "$OPENWRT_DIR/package"
+cp -a "$TMP_DIR/luci-app-zerotier" "$OPENWRT_DIR/package/luci-app-zerotier"
+echo "Staged luci-app-zerotier $ZEROTIER_LUCI_COMMIT into $OPENWRT_DIR/package/luci-app-zerotier"
+
+# ------------------------------------------------------------------------------
+# 7. Enable extra packages in the workspace config.
+#    scripts/build-from-source.sh copies this file to .config and runs
+#    `make defconfig`, which auto-selects feed dependencies (kmod-tun, ip, ...).
+# ------------------------------------------------------------------------------
+echo "==> [7/7] Enabling VPN daemons, LuCI apps, zh_Hans translations, and python3 in $(basename "$CONFIG_FILE")"
 enable_pkg() {
     local sym="CONFIG_PACKAGE_$1"
     if grep -qx "$sym=y" "$CONFIG_FILE"; then
@@ -168,5 +342,9 @@ enable_pkg() {
 enable_pkg zerotier
 enable_pkg tailscale
 enable_pkg python3
+enable_pkg luci-app-zerotier
+enable_pkg luci-i18n-zerotier-zh-cn
+enable_pkg luci-app-tailscale-community
+enable_pkg luci-i18n-tailscale-community-zh-cn
 
 echo "==> Ephemeral fork customizations staged successfully."
