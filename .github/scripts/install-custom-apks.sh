@@ -118,7 +118,7 @@ verify_dist_tarball() {
         echo "ERROR: dist packager did not produce $DIST_TAR" >&2
         exit 1
     fi
-    echo "Verifying VPN keep-list, first-boot restore script, and LuCI VPN apps in the dist tarball:"
+    echo "Verifying sysupgrade keep-list, first-boot restore script, and LuCI VPN apps in the dist tarball:"
     DIST_LIST_FILE="$(mktemp)"
     tar -tzf "$DIST_TAR" > "$DIST_LIST_FILE"
     grep -E 'etc/sysupgrade.conf|etc/uci-defaults/98-u60-vpn-sysupgrade-keep' "$DIST_LIST_FILE" || true
@@ -131,7 +131,7 @@ verify_dist_tarball() {
     SYSUPGRADE_TMP="$(mktemp)"
     tar -xOzf "$DIST_TAR" "$sysupgrade_member" > "$SYSUPGRADE_TMP"
     local keep_path
-    for keep_path in /etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale; do
+    for keep_path in /etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale /etc/config/mitmcap /etc/mitmcap /etc/config/u60-updater; do
         if ! grep -qxF "$keep_path" "$SYSUPGRADE_TMP"; then
             echo "ERROR: dist /etc/sysupgrade.conf is missing $keep_path" >&2
             exit 1

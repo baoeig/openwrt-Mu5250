@@ -9,14 +9,15 @@
 # What it does:
 #   1. Overlays https://github.com/baoeig/luci-app-u60-updater rootfs-overlay/.
 #   2. Writes rootfs-overlay/etc/u60-updater-version build metadata.
-#   3. Ensures ZeroTier/Tailscale state paths are listed in
-#      rootfs-overlay/etc/sysupgrade.conf (deduplicated) so a fresh install
-#      records them for later upgrades.
+#   3. Ensures ZeroTier/Tailscale state paths plus bundled mitmcap and
+#      u60-updater config paths are listed in rootfs-overlay/etc/sysupgrade.conf
+#      (deduplicated) so a fresh install records them for later upgrades.
 #   4. Stages first-boot uci-defaults scripts:
 #        - luci-app-mitmcap on-device post-install replica
-#        - durable re-apply of the VPN keep-list, plus a one-shot restore of
-#          VPN identity files from the U60 A/B rollback slot when
-#          u60-install.sh copied an older /etc/sysupgrade.conf over the image
+#        - durable re-apply of the keep-list, plus a one-shot restore of
+#          VPN identity files and bundled mitmcap/u60-updater state from the
+#          U60 A/B rollback slot when u60-install.sh copied an older
+#          /etc/sysupgrade.conf over the image
 #   5. Downloads and checksum-verifies the latest baoeig/openwrt-mitmcap-u60pro
 #      release .apk files into build/custom-apks/ (fail fast, before the long
 #      OpenWrt compile). They are installed into the rootfs afterwards by
@@ -76,7 +77,11 @@ ZEROTIER_LUCI_COMMIT="d350e7c51abb1a82488bc9c90ba65e4c5604e8b9"
 ZEROTIER_LUCI_PATCH="$REPO_ROOT/.github/patches/luci-app-zerotier-official-init-compat.patch"
 ZEROTIER_LUCI_PATCH_SHA256="2b66d547ff353069410516fe5846dde933b30ef050f45a83aef7be24ccb71786"
 
-VPN_KEEP_PATHS="/etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale"
+# VPN identities plus firmware-bundled mitmcap / u60-updater state.
+# u60-install.sh skips copying /etc/config/* files that the new image already
+# ships (recorded under /usr/share/u60/firmware-configs/) unless the old
+# slot's /etc/sysupgrade.conf lists them. /etc/mitmcap holds the capture CA.
+SYSUPGRADE_KEEP_PATHS="/etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale /etc/config/mitmcap /etc/mitmcap /etc/config/u60-updater"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -148,14 +153,18 @@ BUILD_TIME="$(TZ=Asia/Singapore date --iso-8601=seconds)"
 cat "$REPO_ROOT/rootfs-overlay/etc/u60-updater-version"
 
 # ------------------------------------------------------------------------------
-# 3. Preserve ZeroTier/Tailscale node identities across sysupgrades:
-#    u60-install.sh copies every path listed in the old root's
-#    /etc/sysupgrade.conf into the new root. Official zerotier stores the
-#    node secret in UCI (/etc/config/zerotier); official tailscale stores
-#    node state in /etc/tailscale/tailscaled.state. The extra UCI paths keep
-#    the enabled flag and network membership across upgrades as well.
+# 3. Preserve ZeroTier/Tailscale node identities and bundled mitmcap /
+#    u60-updater state across sysupgrades: u60-install.sh copies every path
+#    listed in the old root's /etc/sysupgrade.conf into the new root.
+#    Official zerotier stores the node secret in UCI (/etc/config/zerotier);
+#    official tailscale stores node state in /etc/tailscale/tailscaled.state.
+#    The extra UCI paths keep the enabled flag and network membership across
+#    upgrades as well. mitmcap and luci-app-u60-updater are baked into the
+#    image, so their /etc/config files are treated as firmware defaults and
+#    would otherwise revert on upgrade unless listed here. /etc/mitmcap keeps
+#    the capture CA so previously trusted clients keep working.
 # ------------------------------------------------------------------------------
-echo "==> [3/8] Ensuring VPN state paths are listed in etc/sysupgrade.conf"
+echo "==> [3/8] Ensuring sysupgrade keep-list paths are listed in etc/sysupgrade.conf"
 SYSUPGRADE_CONF="$REPO_ROOT/rootfs-overlay/etc/sysupgrade.conf"
 mkdir -p "$(dirname "$SYSUPGRADE_CONF")"
 if [ ! -f "$SYSUPGRADE_CONF" ]; then
@@ -166,7 +175,7 @@ if [ ! -f "$SYSUPGRADE_CONF" ]; then
 fi
 # Guarantee the file ends with a newline before appending.
 [ -z "$(tail -c 1 "$SYSUPGRADE_CONF")" ] || echo >> "$SYSUPGRADE_CONF"
-for keep_path in $VPN_KEEP_PATHS; do
+for keep_path in $SYSUPGRADE_KEEP_PATHS; do
     if ! grep -qxF "$keep_path" "$SYSUPGRADE_CONF"; then
         echo "$keep_path" >> "$SYSUPGRADE_CONF"
     fi
@@ -205,37 +214,46 @@ user_exists mitmcap || user_add mitmcap '' "$(grep '^mitmcap:' /etc/group | cut 
 exit 0
 EOF
 
-# 4b. Durable VPN keep-list + one-shot identity restore.
+# 4b. Durable keep-list + one-shot restore of VPN identities and bundled
+#     mitmcap / u60-updater state.
 #     u60-install.sh copies the OLD slot's /etc/sysupgrade.conf over the new
 #     image, then preserves only the paths listed in that OLD file. After the
 #     first boot of this firmware the keep-list is rewritten, so later
 #     upgrades preserve state. If this boot is the upgrade that lost the
 #     keep-list, the previous A/B slot is still mounted at
-#     /data/openwrt-custom (previous_rootfs) and identities are copied back
-#     when the new root still has factory-empty VPN state. A --reset-config
-#     install keeps the image keep-list, so this restore is skipped.
+#     /data/openwrt-custom (previous_rootfs) and identities / bundled configs
+#     are copied back. A --reset-config install keeps the image keep-list, so
+#     this restore is skipped.
 cat > "$REPO_ROOT/rootfs-overlay/etc/uci-defaults/98-u60-vpn-sysupgrade-keep" <<'EOF'
 #!/bin/sh
 # Ephemeral fork customization (baoeig/openwrt-Mu5250 CI): keep ZeroTier and
-# Tailscale identities across u60-install.sh upgrades. BusyBox ash compatible.
+# Tailscale identities plus bundled mitmcap / u60-updater state across
+# u60-install.sh upgrades. BusyBox ash compatible.
 
-keep_paths="/etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale"
+vpn_keep_paths="/etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale"
+bundled_keep_paths="/etc/config/mitmcap /etc/mitmcap /etc/config/u60-updater"
+keep_paths="$vpn_keep_paths $bundled_keep_paths"
 conf="/etc/sysupgrade.conf"
 prev_file="/data/openwrt-custom/state/previous_rootfs"
 
-missing_keep=0
+missing_vpn=0
+missing_bundled=0
 if [ ! -f "$conf" ]; then
-	missing_keep=1
+	missing_vpn=1
+	missing_bundled=1
 else
-	for keep_path in $keep_paths; do
-		grep -qxF "$keep_path" "$conf" || missing_keep=1
+	for keep_path in $vpn_keep_paths; do
+		grep -qxF "$keep_path" "$conf" || missing_vpn=1
+	done
+	for keep_path in $bundled_keep_paths; do
+		grep -qxF "$keep_path" "$conf" || missing_bundled=1
 	done
 fi
 
-# Restore identities from the rollback slot only when the keep-list was lost
-# (upgrade from a firmware whose sysupgrade.conf lacked these paths) and the
-# new root has not already received them.
-if [ "$missing_keep" -eq 1 ] && [ -f "$prev_file" ]; then
+# Restore identities from the rollback slot only when the VPN keep-list was
+# lost (upgrade from a firmware whose sysupgrade.conf lacked these paths) and
+# the new root has not already received them.
+if [ "$missing_vpn" -eq 1 ] && [ -f "$prev_file" ]; then
 	prev="$(cat "$prev_file" 2>/dev/null || true)"
 	case "$prev" in
 		/data/openwrt-custom/versions/*)
@@ -263,6 +281,31 @@ if [ "$missing_keep" -eq 1 ] && [ -f "$prev_file" ]; then
 				if [ -d "$prev/var/lib/tailscale" ] && [ ! -d /var/lib/tailscale ]; then
 					mkdir -p /var/lib/tailscale
 					cp -prf "$prev/var/lib/tailscale/." /var/lib/tailscale/
+				fi
+			fi
+			;;
+	esac
+fi
+
+# mitmcap and luci-app-u60-updater ship in the image, so u60-install.sh treats
+# their UCI files as firmware defaults and skips the old-slot copy unless the
+# previous sysupgrade.conf listed them. Restore those files (and the mitmcap
+# CA directory) from the rollback slot on the upgrade that first adds the
+# keep-list entries. Overwrite the image defaults: they are not empty.
+if [ "$missing_bundled" -eq 1 ] && [ -f "$prev_file" ]; then
+	prev="$(cat "$prev_file" 2>/dev/null || true)"
+	case "$prev" in
+		/data/openwrt-custom/versions/*)
+			if [ -d "$prev" ] && [ "$prev" != "/" ]; then
+				if [ -f "$prev/etc/config/mitmcap" ]; then
+					cp -pf "$prev/etc/config/mitmcap" /etc/config/mitmcap
+				fi
+				if [ -d "$prev/etc/mitmcap" ]; then
+					mkdir -p /etc/mitmcap
+					cp -prf "$prev/etc/mitmcap/." /etc/mitmcap/
+				fi
+				if [ -f "$prev/etc/config/u60-updater" ]; then
+					cp -pf "$prev/etc/config/u60-updater" /etc/config/u60-updater
 				fi
 			fi
 			;;

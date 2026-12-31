@@ -76,7 +76,7 @@ required = [
     "./rootfs/usr/lib/lua/luci/i18n/zerotier.zh-cn.lmo",
     "./rootfs/usr/lib/lua/luci/i18n/community.zh-cn.lmo",
 ]
-keep = b"/etc/zerotier\n/etc/tailscale\n/var/lib/tailscale\n/etc/config/zerotier\n/etc/config/tailscale\n"
+keep = b"/etc/zerotier\n/etc/tailscale\n/var/lib/tailscale\n/etc/config/zerotier\n/etc/config/tailscale\n/etc/config/mitmcap\n/etc/mitmcap\n/etc/config/u60-updater\n"
 with tarfile.open(tar_path, "w:gz") as tf:
     def add(name, data=b"x"):
         ti = tarfile.TarInfo(name=name)
@@ -160,6 +160,57 @@ else
     else
         fail "verifier failed for the wrong reason when zerotier-one was missing"
         cat "$WORKDIR/missing.err" >&2 || true
+    fi
+fi
+
+echo "==> Sysupgrade keep-list covers bundled mitmcap and u60-updater state"
+KEEP_PATHS="/etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale /etc/config/mitmcap /etc/mitmcap /etc/config/u60-updater"
+keep_ok=1
+for keep_path in $KEEP_PATHS; do
+    if ! grep -Fq "$keep_path" .github/scripts/prepare-custom-build.sh; then
+        fail "prepare-custom-build.sh is missing keep-list path $keep_path"
+        keep_ok=0
+    fi
+    if ! grep -Fq "$keep_path" .github/scripts/install-custom-apks.sh; then
+        fail "install-custom-apks.sh is missing keep-list path $keep_path"
+        keep_ok=0
+    fi
+done
+if [ "$keep_ok" -eq 1 ]; then
+    pass "prepare-custom-build.sh and install-custom-apks.sh list all 8 keep-list paths"
+fi
+if grep -Fq 'bundled_keep_paths="/etc/config/mitmcap /etc/mitmcap /etc/config/u60-updater"' \
+    .github/scripts/prepare-custom-build.sh; then
+    pass "first-boot keep-list script re-ensures mitmcap and u60-updater paths"
+else
+    fail "first-boot keep-list script does not re-ensure mitmcap and u60-updater paths"
+fi
+
+python3 - "$WORKDIR" <<'PY'
+import io, os, tarfile, sys
+root = sys.argv[1]
+src = open(os.path.join(root, "tar-path")).read().strip()
+dst = os.path.join(root, "missing-mitmcap-keep.tar.gz")
+old_keep = b"/etc/zerotier\n/etc/tailscale\n/var/lib/tailscale\n/etc/config/zerotier\n/etc/config/tailscale\n"
+with tarfile.open(src, "r:gz") as inn, tarfile.open(dst, "w:gz") as out:
+    for m in inn:
+        f = inn.extractfile(m) if m.isfile() else None
+        if m.name.endswith("etc/sysupgrade.conf"):
+            ti = tarfile.TarInfo(name=m.name)
+            ti.size = len(old_keep)
+            out.addfile(ti, io.BytesIO(old_keep))
+        else:
+            out.addfile(m, f)
+print(dst)
+PY
+if VERIFY_DIST_ONLY=1 DIST_TAR="$WORKDIR/missing-mitmcap-keep.tar.gz" ./.github/scripts/install-custom-apks.sh >/dev/null 2>"$WORKDIR/missing-keep.err"; then
+    fail "verifier accepted a sysupgrade.conf missing bundled mitmcap/u60-updater keep paths"
+else
+    if grep -q 'missing /etc/config/mitmcap' "$WORKDIR/missing-keep.err"; then
+        pass "verifier fails when sysupgrade.conf omits /etc/config/mitmcap"
+    else
+        fail "verifier failed for the wrong reason when mitmcap keep path was missing"
+        cat "$WORKDIR/missing-keep.err" >&2 || true
     fi
 fi
 
