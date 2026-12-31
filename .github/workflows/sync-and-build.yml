@@ -149,20 +149,91 @@ jobs:
             python3-pyelftools rsync swig unzip zlib1g-dev file wget curl \
             xz-utils pkg-config
 
+      - name: Compute OpenWrt cache keys
+        id: cachekeys
+        run: ./.github/scripts/openwrt-ci-cache.sh emit-keys
+
+      # OpenWrt 25.12.6 ignores the environment DL_DIR exported by
+      # scripts/build-from-source.sh; prepare-custom-build.sh sets
+      # CONFIG_DOWNLOAD_FOLDER to this directory so the cache is used.
       - name: Restore OpenWrt download cache
-        uses: actions/cache@v4
+        id: dl-cache
+        uses: actions/cache/restore@v4
         with:
           path: build/cache/dl
-          key: openwrt-dl-${{ needs.sync.outputs.short_sha }}
+          key: openwrt-dl-${{ steps.cachekeys.outputs.openwrt_sha }}-${{ needs.sync.outputs.short_sha }}
           restore-keys: |
+            openwrt-dl-${{ steps.cachekeys.outputs.openwrt_sha }}-
+            ${{ steps.cachekeys.outputs.dl_restore_key }}
             openwrt-dl-
 
+      # Host tools + cross toolchain. Restoring staging_dir alone is not
+      # enough: OpenWrt stampfile()/timestamp.pl rebuild unless stamps are
+      # newer than tools/ and toolchain/. refresh-stamps below fixes mtimes.
+      - name: Restore OpenWrt host tools and toolchain cache
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/work/openwrt/staging_dir/host
+            build/work/openwrt/staging_dir/toolchain-aarch64_generic_gcc-14.3.0_musl
+            build/work/openwrt/build_dir/host
+            build/work/openwrt/build_dir/toolchain-aarch64_generic_gcc-14.3.0_musl
+            build/work/openwrt/tmp/.build
+          key: ${{ steps.cachekeys.outputs.toolchain_key }}
+
+      - name: Restore OpenWrt ccache
+        id: ccache-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/cache/ccache
+          key: openwrt-ccache-${{ steps.cachekeys.outputs.tools_hash }}-${{ github.run_id }}
+          restore-keys: |
+            openwrt-ccache-${{ steps.cachekeys.outputs.tools_hash }}-
+            ${{ steps.cachekeys.outputs.ccache_restore_key }}
+
+      - name: Refresh restored OpenWrt stamps
+        run: ./.github/scripts/openwrt-ci-cache.sh refresh-stamps
+
       - name: Build from source
+        env:
+          # OpenWrt 25.12.6 exports CCACHE_NOCOMPRESS=true, so the 2G cap is
+          # uncompressed. Combined with the toolchain/dl caches this stays
+          # well under the 10 GB GitHub Actions cache budget.
+          CCACHE_MAXSIZE: 2G
+          CCACHE_DIR: ${{ github.workspace }}/build/cache/ccache
         run: |
           set -euo pipefail
           ./scripts/build-from-source.sh
           echo "Disk space after build:"
           df -h
+          ./.github/scripts/openwrt-ci-cache.sh report
+
+      - name: Save OpenWrt download cache
+        if: success() && steps.dl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/cache/dl
+          key: openwrt-dl-${{ steps.cachekeys.outputs.openwrt_sha }}-${{ needs.sync.outputs.short_sha }}
+
+      - name: Save OpenWrt host tools and toolchain cache
+        if: success() && steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/work/openwrt/staging_dir/host
+            build/work/openwrt/staging_dir/toolchain-aarch64_generic_gcc-14.3.0_musl
+            build/work/openwrt/build_dir/host
+            build/work/openwrt/build_dir/toolchain-aarch64_generic_gcc-14.3.0_musl
+            build/work/openwrt/tmp/.build
+          key: ${{ steps.cachekeys.outputs.toolchain_key }}
+
+      - name: Save OpenWrt ccache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: build/cache/ccache
+          key: openwrt-ccache-${{ steps.cachekeys.outputs.tools_hash }}-${{ github.run_id }}
 
       # Installs the verified mitmcap-runtime.apk + luci-app-mitmcap.apk into
       # the freshly built rootfs with the build's own host apk tool (their

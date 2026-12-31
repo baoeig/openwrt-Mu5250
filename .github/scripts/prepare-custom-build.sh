@@ -28,6 +28,10 @@
 #      configs/u60-b31-stage5.config: zerotier, tailscale, python3,
 #      luci-app-zerotier, luci-i18n-zerotier-zh-cn,
 #      luci-app-tailscale-community, luci-i18n-tailscale-community-zh-cn.
+#   8. Enables CONFIG_DEVEL + CONFIG_CCACHE, points OpenWrt downloads and
+#      ccache at build/cache/{dl,ccache}, and pins OpenWrt source mtimes so
+#      a restored host-tools/toolchain cache is reused. See
+#      .github/scripts/openwrt-ci-cache.sh.
 #
 # Required environment: UPSTREAM_SHA, SHORT_SHA, RELEASE_TAG.
 # ==============================================================================
@@ -72,7 +76,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 # 1. Overlay baoeig/luci-app-u60-updater rootfs-overlay/. (cp -a keeps modes,
 #    executable bits and symlinks).
 # ------------------------------------------------------------------------------
-echo "==> [1/7] Injecting luci-app-u60-updater rootfs overlay"
+echo "==> [1/8] Injecting luci-app-u60-updater rootfs overlay"
 git clone --depth 1 "$U60_UPDATER_REPO" "$TMP_DIR/u60-updater"
 if [ -d "$TMP_DIR/u60-updater/rootfs-overlay" ]; then
     cp -a "$TMP_DIR/u60-updater/rootfs-overlay/." "$REPO_ROOT/rootfs-overlay/"
@@ -86,7 +90,7 @@ fi
 # ------------------------------------------------------------------------------
 # 2. Build metadata consumed by luci-app-u60-updater.
 # ------------------------------------------------------------------------------
-echo "==> [2/7] Writing rootfs-overlay/etc/u60-updater-version"
+echo "==> [2/8] Writing rootfs-overlay/etc/u60-updater-version"
 BUILD_TIME="$(TZ=Asia/Singapore date --iso-8601=seconds)"
 {
     echo "UPSTREAM_SHA=$UPSTREAM_SHA"
@@ -104,7 +108,7 @@ cat "$REPO_ROOT/rootfs-overlay/etc/u60-updater-version"
 #    node state in /etc/tailscale/tailscaled.state. The extra UCI paths keep
 #    the enabled flag and network membership across upgrades as well.
 # ------------------------------------------------------------------------------
-echo "==> [3/7] Ensuring VPN state paths are listed in etc/sysupgrade.conf"
+echo "==> [3/8] Ensuring VPN state paths are listed in etc/sysupgrade.conf"
 SYSUPGRADE_CONF="$REPO_ROOT/rootfs-overlay/etc/sysupgrade.conf"
 mkdir -p "$(dirname "$SYSUPGRADE_CONF")"
 if [ ! -f "$SYSUPGRADE_CONF" ]; then
@@ -127,7 +131,7 @@ cat "$SYSUPGRADE_CONF"
 #    file in /etc/uci-defaults/ on first boot (START=10, before tailscale 80
 #    and zerotier 90).
 # ------------------------------------------------------------------------------
-echo "==> [4/7] Staging first-boot uci-defaults scripts"
+echo "==> [4/8] Staging first-boot uci-defaults scripts"
 mkdir -p "$REPO_ROOT/rootfs-overlay/etc/uci-defaults"
 
 # 4a. Replica of luci-app-mitmcap's on-device post-install script.
@@ -239,7 +243,7 @@ EOF
 # ------------------------------------------------------------------------------
 # 5. Download + verify the latest mitmcap release packages (fail fast).
 # ------------------------------------------------------------------------------
-echo "==> [5/7] Downloading latest $MITMCAP_REPO release .apk files"
+echo "==> [5/8] Downloading latest $MITMCAP_REPO release .apk files"
 mkdir -p "$APK_DIR"
 for f in mitmcap-runtime.apk luci-app-mitmcap.apk SHA256SUMS; do
     curl --fail --location --silent --show-error \
@@ -267,7 +271,7 @@ fi
 #    The LuCI app must already sit in package/ before defconfig, otherwise
 #    CONFIG_PACKAGE_luci-app-zerotier is dropped as an unknown symbol.
 # ------------------------------------------------------------------------------
-echo "==> [6/7] Staging pinned luci-app-zerotier into the OpenWrt package tree"
+echo "==> [6/8] Staging pinned luci-app-zerotier into the OpenWrt package tree"
 if [ ! -f "$ZEROTIER_LUCI_PATCH" ]; then
     echo "ERROR: missing $ZEROTIER_LUCI_PATCH" >&2
     exit 1
@@ -326,7 +330,7 @@ echo "Staged luci-app-zerotier $ZEROTIER_LUCI_COMMIT into $OPENWRT_DIR/package/l
 #    scripts/build-from-source.sh copies this file to .config and runs
 #    `make defconfig`, which auto-selects feed dependencies (kmod-tun, ip, ...).
 # ------------------------------------------------------------------------------
-echo "==> [7/7] Enabling VPN daemons, LuCI apps, zh_Hans translations, and python3 in $(basename "$CONFIG_FILE")"
+echo "==> [7/8] Enabling VPN daemons, LuCI apps, zh_Hans translations, and python3 in $(basename "$CONFIG_FILE")"
 enable_pkg() {
     local sym="CONFIG_PACKAGE_$1"
     if grep -qx "$sym=y" "$CONFIG_FILE"; then
@@ -346,5 +350,17 @@ enable_pkg luci-app-zerotier
 enable_pkg luci-i18n-zerotier-zh-cn
 enable_pkg luci-app-tailscale-community
 enable_pkg luci-i18n-tailscale-community-zh-cn
+
+# ------------------------------------------------------------------------------
+# 8. CI-only compiler cache + download folder. CONFIG_CCACHE is invisible to
+#    kconfig unless CONFIG_DEVEL=y, and make defconfig drops it otherwise.
+#    Source mtimes are pinned after every tree edit so restored OpenWrt
+#    stamps can skip the host-tools/toolchain rebuild.
+# ------------------------------------------------------------------------------
+echo "==> [8/8] Enabling OpenWrt ccache and preparing download/ccache directories"
+CONFIG_FILE="$CONFIG_FILE" OPENWRT_DIR="$OPENWRT_DIR" \
+    "$REPO_ROOT/.github/scripts/openwrt-ci-cache.sh" enable-config
+CONFIG_FILE="$CONFIG_FILE" OPENWRT_DIR="$OPENWRT_DIR" \
+    "$REPO_ROOT/.github/scripts/openwrt-ci-cache.sh" prepare-tree
 
 echo "==> Ephemeral fork customizations staged successfully."
