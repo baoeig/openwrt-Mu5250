@@ -20,6 +20,12 @@
 # (--no-network), so the build fails loudly if a dependency is ever missing
 # from configs/u60-b31-stage5.config.
 #
+# Before repacking, the raw rootfs is also checked for the LuCI VPN apps that
+# prepare-custom-build.sh enabled in the OpenWrt config (luci-app-zerotier and
+# luci-app-tailscale-community, plus their zh_Hans translations). Those
+# packages are compiled into the image by build-from-source.sh; this step
+# only verifies they landed in the rootfs.
+#
 # Requires passwordless sudo (GitHub Actions runner) to preserve root
 # ownership and permissions inside the rootfs tarball.
 # ==============================================================================
@@ -90,6 +96,42 @@ if ! find "$ROOTFS_WORK/etc/rc.d" -maxdepth 1 -name 'S[0-9][0-9]mitmcap' | grep 
     exit 1
 fi
 
+echo "==> [3b/4] Verifying LuCI ZeroTier/Tailscale apps in the built rootfs"
+require_rootfs_path() {
+    if [ ! -e "$ROOTFS_WORK/$1" ]; then
+        echo "ERROR: expected rootfs path /$1 is missing" >&2
+        exit 1
+    fi
+}
+for pkg in zerotier tailscale luci-app-zerotier luci-app-tailscale-community \
+           luci-i18n-zerotier-zh-cn luci-i18n-tailscale-community-zh-cn; do
+    if ! sudo "$APK_BIN" --root "$ROOTFS_WORK" --no-logfile info --installed "$pkg" >/dev/null; then
+        echo "ERROR: $pkg is not registered in the rootfs apk database" >&2
+        exit 1
+    fi
+    echo "installed: $pkg"
+done
+require_rootfs_path usr/bin/zerotier-one
+require_rootfs_path usr/sbin/tailscale
+require_rootfs_path etc/init.d/zerotier
+require_rootfs_path etc/init.d/tailscale
+require_rootfs_path etc/config/zerotier
+require_rootfs_path etc/config/tailscale
+require_rootfs_path www/luci-static/resources/view/zerotier/config.js
+require_rootfs_path www/luci-static/resources/view/zerotier/interface.js
+require_rootfs_path www/luci-static/resources/view/tailscale.js
+require_rootfs_path usr/share/luci/menu.d/luci-app-zerotier.json
+require_rootfs_path usr/share/luci/menu.d/luci-app-tailscale-community.json
+require_rootfs_path usr/share/rpcd/acl.d/luci-app-zerotier.json
+require_rootfs_path usr/share/rpcd/acl.d/luci-app-tailscale-community.json
+require_rootfs_path usr/share/rpcd/ucode/tailscale.uc
+require_rootfs_path usr/lib/lua/luci/i18n/zerotier.zh-cn.lmo
+require_rootfs_path usr/lib/lua/luci/i18n/community.zh-cn.lmo
+if sudo grep -q 'fw_allow_input' "$ROOTFS_WORK/www/luci-static/resources/view/zerotier/config.js"; then
+    echo "ERROR: luci-app-zerotier still contains ImmortalWrt firewall options" >&2
+    exit 1
+fi
+
 echo "==> [4/4] Repacking raw rootfs and re-running the dist packager"
 sudo tar -czf "$RAW_ROOTFS.new" -C "$ROOTFS_WORK" --numeric-owner .
 sudo mv -f "$RAW_ROOTFS.new" "$RAW_ROOTFS"
@@ -101,5 +143,37 @@ if [ -f "$REPO_ROOT/build/pycrate-runtime.zip" ]; then
     export U60_SIGNALING_RUNTIME_ZIP="$REPO_ROOT/build/pycrate-runtime.zip"
 fi
 python3 "$REPO_ROOT/scripts/package-installer.py"
+
+# Overlay files (sysupgrade keep-list + first-boot restore) are merged by the
+# packager, so check the published tarball rather than the raw OpenWrt rootfs.
+DIST_TAR="$REPO_ROOT/dist/u60pro-openwrt-25.12.6-universal.tar.gz"
+if [ ! -f "$DIST_TAR" ]; then
+    echo "ERROR: dist packager did not produce $DIST_TAR" >&2
+    exit 1
+fi
+echo "Verifying VPN keep-list and first-boot restore script in the dist tarball:"
+DIST_LIST="$(tar -tzf "$DIST_TAR")"
+printf '%s\n' "$DIST_LIST" | grep -E 'etc/sysupgrade.conf|etc/uci-defaults/98-u60-vpn-sysupgrade-keep' || true
+sysupgrade_member=""
+for cand in ./etc/sysupgrade.conf etc/sysupgrade.conf; do
+    if printf '%s\n' "$DIST_LIST" | grep -qx "$cand"; then
+        sysupgrade_member="$cand"
+        break
+    fi
+done
+if [ -z "$sysupgrade_member" ]; then
+    echo "ERROR: dist tarball is missing etc/sysupgrade.conf" >&2
+    exit 1
+fi
+for keep_path in /etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale; do
+    if ! tar -xOzf "$DIST_TAR" "$sysupgrade_member" | grep -qxF "$keep_path"; then
+        echo "ERROR: dist /etc/sysupgrade.conf is missing $keep_path" >&2
+        exit 1
+    fi
+done
+if ! printf '%s\n' "$DIST_LIST" | grep -Eq '(^|/)etc/uci-defaults/98-u60-vpn-sysupgrade-keep$'; then
+    echo "ERROR: dist tarball is missing etc/uci-defaults/98-u60-vpn-sysupgrade-keep" >&2
+    exit 1
+fi
 
 echo "==> Custom apk packages installed and dist/ repackaged."

@@ -1,0 +1,77 @@
+diff -ruN a/htdocs/luci-static/resources/view/zerotier/config.js b/htdocs/luci-static/resources/view/zerotier/config.js
+--- a/htdocs/luci-static/resources/view/zerotier/config.js
++++ b/htdocs/luci-static/resources/view/zerotier/config.js
+@@ -9,7 +9,6 @@
+ 'require rpc';
+ 'require uci';
+ 'require view';
+-'require tools.widgets as widgets';
+ 
+ const callServiceList = rpc.declare({
+ 	object: 'service',
+@@ -84,9 +83,6 @@
+ 				_('Copy the contents of the persistent configuration directory to memory instead of linking it, this avoids writing to flash.'));
+ 		o.depends({'config_path': '', '!reverse': true});
+ 
+-		o = s.option(form.Flag, 'fw_allow_input', _('Allow input traffic'),
+-			_('Allow input traffic to the ZeroTier daemon.'));
+-
+ 		o = s.option(form.Button, '_panel', _('ZeroTier Central'),
+ 			_('Create or manage your ZeroTier network, and auth clients who could access.'));
+ 		o.inputtitle = _('Open website');
+@@ -101,10 +97,6 @@
+ 		s.sortable = true;
+ 		s.nodescriptions = true;
+ 
+-		o = s.option(form.Flag, 'enabled', _('Enable'));
+-		o.default = o.enabled;
+-		o.editable = true;
+-
+ 		o = s.option(form.Value, 'id', _('Network ID'));
+ 		o.rmempty = false;
+ 		o.width = '20%';
+@@ -126,32 +118,6 @@
+ 			_('Allow ZeroTier to set DNS servers.'));
+ 		o.editable = true;
+ 
+-		o = s.option(form.Flag, 'fw_allow_input', _('Allow input'),
+-			_('Allow input traffic from the ZeroTier network.'));
+-		o.editable = true;
+-
+-		o = s.option(form.Flag, 'fw_allow_forward', _('Allow forward'),
+-			_('Allow forward traffic from/to the ZeroTier network.'));
+-		o.editable = true;
+-
+-		o = s.option(widgets.DeviceSelect, 'fw_forward_ifaces', _('Forward interfaces'),
+-			_('Leave empty for all.'));
+-		o.multiple = true;
+-		o.noaliases = true;
+-		o.depends('fw_allow_forward', '1');
+-		o.modalonly = true;
+-
+-		o = s.option(form.Flag, 'fw_allow_masq', _('Masquerading'),
+-			_('Enable network address and port translation (NAT) for outbound traffic for this network.'));
+-		o.editable = true;
+-
+-		o = s.option(widgets.DeviceSelect, 'fw_masq_ifaces', _('Masquerade interfaces'),
+-			_('Leave empty for all.'));
+-		o.multiple = true;
+-		o.noaliases = true;
+-		o.depends('fw_allow_masq', '1');
+-		o.modalonly = true;
+-
+ 		return m.render();
+ 	}
+ });
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -7,7 +7,7 @@
+ LUCI_TITLE:=LuCI for Zerotier
+ LUCI_DEPENDS:=+zerotier
+ 
+-include ../../luci.mk
++include $(TOPDIR)/feeds/luci/luci.mk
+ 
+ # call BuildPackage - OpenWrt buildroot signature
+ 

@@ -126,9 +126,10 @@ jobs:
       # Ephemeral, runner-only workspace customizations (nothing is committed,
       # so the daily upstream merge stays conflict-free): overlays
       # baoeig/luci-app-u60-updater, writes /etc/u60-updater-version, keeps
-      # ZeroTier/Tailscale state in etc/sysupgrade.conf, stages the verified
-      # baoeig/openwrt-mitmcap-u60pro release .apk files, and enables
-      # zerotier/tailscale/python3 in the workspace copy of the build config.
+      # ZeroTier/Tailscale state in etc/sysupgrade.conf, stages a first-boot
+      # keep-list repair, stages the verified baoeig/openwrt-mitmcap-u60pro
+      # release .apk files, pre-seeds pinned luci-app-zerotier, and enables
+      # zerotier/tailscale plus their LuCI apps in the workspace build config.
       - name: Prepare fork customizations (ephemeral)
         id: custom
         env:
@@ -166,7 +167,8 @@ jobs:
       # Installs the verified mitmcap-runtime.apk + luci-app-mitmcap.apk into
       # the freshly built rootfs with the build's own host apk tool (their
       # feed dependencies are resolved offline against the rootfs package
-      # database), enables their init scripts, and re-runs the dist packager.
+      # database), enables their init scripts, verifies the compiled LuCI
+      # ZeroTier/Tailscale apps, and re-runs the dist packager.
       - name: Install mitmcap packages into rootfs
         run: ./.github/scripts/install-custom-apks.sh
 
@@ -211,7 +213,8 @@ jobs:
             echo "- [\`luci-app-u60-updater\`](https://github.com/baoeig/luci-app-u60-updater) rootfs overlay with \`/etc/u60-updater-version\` build metadata"
             echo "- [\`openwrt-mitmcap-u60pro\`](https://github.com/baoeig/openwrt-mitmcap-u60pro) release \`$MITMCAP_TAG\`: \`mitmcap-runtime\` + \`luci-app-mitmcap\` preinstalled (checksum-verified)"
             echo "- Official OpenWrt 25.12 packages: \`zerotier\`, \`tailscale\`"
-            echo "- \`/etc/zerotier\`, \`/etc/tailscale\`, \`/var/lib/tailscale\` are listed in \`/etc/sysupgrade.conf\` so VPN node identities survive future upgrades"
+            echo "- LuCI: \`luci-app-tailscale-community\` from the OpenWrt 25.12 LuCI feed, and \`luci-app-zerotier\` from ImmortalWrt luci commit \`d350e7c51abb1a82488bc9c90ba65e4c5604e8b9\` (patched for the official zerotier init), both with \`zh_Hans\` translations"
+            echo "- \`/etc/zerotier\`, \`/etc/tailscale\`, \`/var/lib/tailscale\`, \`/etc/config/zerotier\`, and \`/etc/config/tailscale\` are listed in \`/etc/sysupgrade.conf\`; first boot re-applies that keep-list after \`u60-install.sh\` copies the previous slot's file"
             echo
             echo "### Recent upstream commits"
             echo
