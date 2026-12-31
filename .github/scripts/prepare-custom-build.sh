@@ -60,6 +60,15 @@ fi
 OPENWRT_DIR="${OPENWRT_DIR:-$WORK_DIR/openwrt}"
 OPENWRT_TAG="${OPENWRT_TAG:-v25.12.6}"
 
+# Fail before any network work if a previous cache restore created this path
+# without a git checkout. git clone cannot reuse a non-empty non-repo dir.
+if [ -d "$OPENWRT_DIR" ] && [ ! -d "$OPENWRT_DIR/.git" ]; then
+    echo "ERROR: $OPENWRT_DIR exists but is not an OpenWrt git checkout." >&2
+    echo "Refusing to continue: a cache restore into this path before clone" >&2
+    echo "would make git clone fail with 'already exists and is not empty'." >&2
+    exit 1
+fi
+
 # ImmortalWrt luci-app-zerotier, pinned to the commit inspected for this change.
 # Official OpenWrt 25.12 LuCI has no luci-app-zerotier.
 ZEROTIER_LUCI_REPO="${ZEROTIER_LUCI_REPO:-https://github.com/immortalwrt/luci.git}"
@@ -72,12 +81,50 @@ VPN_KEEP_PATHS="/etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zero
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+retry() {
+    local attempts="$1"
+    shift
+    local n=1
+    local delay=2
+    until "$@"; do
+        if [ "$n" -ge "$attempts" ]; then
+            echo "ERROR: command failed after ${attempts} attempts: $*" >&2
+            return 1
+        fi
+        echo "WARNING: attempt ${n}/${attempts} failed: $*; retrying in ${delay}s" >&2
+        sleep "$delay"
+        n=$((n + 1))
+        delay=$((delay * 2))
+    done
+}
+
+git_clone_retry() {
+    local dest="${!#}"
+    local n=1
+    local delay=2
+    local attempts=4
+    while true; do
+        if git clone "$@"; then
+            return 0
+        fi
+        rm -rf "$dest"
+        if [ "$n" -ge "$attempts" ]; then
+            echo "ERROR: git clone failed after ${attempts} attempts: $*" >&2
+            return 1
+        fi
+        echo "WARNING: git clone attempt ${n}/${attempts} failed; retrying in ${delay}s" >&2
+        sleep "$delay"
+        n=$((n + 1))
+        delay=$((delay * 2))
+    done
+}
+
 # ------------------------------------------------------------------------------
 # 1. Overlay baoeig/luci-app-u60-updater rootfs-overlay/. (cp -a keeps modes,
 #    executable bits and symlinks).
 # ------------------------------------------------------------------------------
 echo "==> [1/8] Injecting luci-app-u60-updater rootfs overlay"
-git clone --depth 1 "$U60_UPDATER_REPO" "$TMP_DIR/u60-updater"
+git_clone_retry --depth 1 "$U60_UPDATER_REPO" "$TMP_DIR/u60-updater"
 if [ -d "$TMP_DIR/u60-updater/rootfs-overlay" ]; then
     cp -a "$TMP_DIR/u60-updater/rootfs-overlay/." "$REPO_ROOT/rootfs-overlay/"
     echo "Overlayed files from $U60_UPDATER_REPO:"
@@ -278,14 +325,16 @@ if [ ! -f "$ZEROTIER_LUCI_PATCH" ]; then
 fi
 echo "$ZEROTIER_LUCI_PATCH_SHA256  $ZEROTIER_LUCI_PATCH" | sha256sum -c -
 
+# Cache restore later writes staging_dir/build_dir into this tree. Clone NOW
+# so those restored paths land inside an existing git checkout.
 if [ ! -d "$OPENWRT_DIR/.git" ]; then
     mkdir -p "$(dirname "$OPENWRT_DIR")"
-    git clone --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git "$OPENWRT_DIR"
+    git_clone_retry --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git "$OPENWRT_DIR"
 fi
 
-git clone --filter=blob:none --sparse --no-checkout "$ZEROTIER_LUCI_REPO" "$TMP_DIR/immortalwrt-luci"
+git_clone_retry --filter=blob:none --sparse --no-checkout "$ZEROTIER_LUCI_REPO" "$TMP_DIR/immortalwrt-luci"
 git -C "$TMP_DIR/immortalwrt-luci" sparse-checkout set applications/luci-app-zerotier
-git -C "$TMP_DIR/immortalwrt-luci" fetch --depth 1 origin "$ZEROTIER_LUCI_COMMIT"
+retry 4 git -C "$TMP_DIR/immortalwrt-luci" fetch --depth 1 origin "$ZEROTIER_LUCI_COMMIT"
 git -C "$TMP_DIR/immortalwrt-luci" checkout --detach "$ZEROTIER_LUCI_COMMIT"
 got_commit="$(git -C "$TMP_DIR/immortalwrt-luci" rev-parse HEAD)"
 if [ "$got_commit" != "$ZEROTIER_LUCI_COMMIT" ]; then

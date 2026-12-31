@@ -37,16 +37,39 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
+DIST_LIST_FILE=""
+SYSUPGRADE_TMP=""
+ROOTFS_WORK=""
+
+cleanup() {
+    if [ -n "${DIST_LIST_FILE}" ]; then
+        rm -f "$DIST_LIST_FILE"
+    fi
+    if [ -n "${SYSUPGRADE_TMP}" ]; then
+        rm -f "$SYSUPGRADE_TMP"
+    fi
+    if [ -n "${ROOTFS_WORK}" ]; then
+        sudo rm -rf "$ROOTFS_WORK"
+    fi
+}
+trap cleanup EXIT
+
 # scripts/package-installer.py writes universal-tarball members as
 # ./boot/..., ./bin/..., and ./rootfs/<rootfs-relative-path>. Accept an
 # optional leading ./ and an optional rootfs/ prefix so verification matches
 # that layout (and still works if a future packager drops either prefix).
+#
+# Lookups MUST be file-backed. `printf '%s\n' "$DIST_LIST" | grep -qxF` under
+# `set -o pipefail` dies with SIGPIPE when grep -q exits early on a real
+# firmware listing (>64 KB). Run #8 failed exactly that way after 85 minutes:
+# grep matched ./rootfs/usr/bin/zerotier-one, printf got EPIPE, pipefail
+# treated the pipeline as failure, and the script reported the file missing.
 find_dist_member() {
     local rel="${1#/}"
     rel="${rel#./}"
     local cand
     for cand in "./rootfs/${rel}" "rootfs/${rel}" "./${rel}" "${rel}"; do
-        if printf '%s\n' "$DIST_LIST" | grep -qxF -- "$cand"; then
+        if grep -qxF -- "$cand" "$DIST_LIST_FILE"; then
             printf '%s\n' "$cand"
             return 0
         fi
@@ -62,6 +85,33 @@ require_dist_path() {
     fi
 }
 
+# Create procd lock/run directories inside the extracted rootfs without
+# following absolute host symlinks (OpenWrt often ships /var -> /tmp).
+ensure_rootfs_runtime_dirs() {
+    local root="$1"
+    local var_path="$root/var"
+    local resolved=""
+
+    sudo mkdir -p "$root/tmp/lock" "$root/tmp/run" "$root/tmp/var"
+
+    if [ -L "$var_path" ]; then
+        resolved="$(sudo realpath -m "$var_path" 2>/dev/null || true)"
+    elif [ -d "$var_path" ] || [ ! -e "$var_path" ]; then
+        resolved="$var_path"
+    fi
+
+    # Keep created paths inside the extracted rootfs. An absolute /var -> /tmp
+    # symlink would otherwise mkdir the runner's /tmp.
+    case "$resolved" in
+        "$root"|"$root"/*)
+            sudo mkdir -p "$resolved/lock" "$resolved/run"
+            ;;
+        *)
+            echo "NOTE: $var_path resolves outside the rootfs (${resolved:-unset}); using $root/tmp for procd locks"
+            ;;
+    esac
+}
+
 verify_dist_tarball() {
     DIST_TAR="${DIST_TAR:-$REPO_ROOT/dist/u60pro-openwrt-25.12.6-universal.tar.gz}"
     if [ ! -f "$DIST_TAR" ]; then
@@ -69,17 +119,20 @@ verify_dist_tarball() {
         exit 1
     fi
     echo "Verifying VPN keep-list, first-boot restore script, and LuCI VPN apps in the dist tarball:"
-    DIST_LIST="$(tar -tzf "$DIST_TAR")"
-    printf '%s\n' "$DIST_LIST" | grep -E 'etc/sysupgrade.conf|etc/uci-defaults/98-u60-vpn-sysupgrade-keep' || true
+    DIST_LIST_FILE="$(mktemp)"
+    tar -tzf "$DIST_TAR" > "$DIST_LIST_FILE"
+    grep -E 'etc/sysupgrade.conf|etc/uci-defaults/98-u60-vpn-sysupgrade-keep' "$DIST_LIST_FILE" || true
 
     local sysupgrade_member
     if ! sysupgrade_member="$(find_dist_member etc/sysupgrade.conf)"; then
         echo "ERROR: dist tarball is missing etc/sysupgrade.conf" >&2
         exit 1
     fi
+    SYSUPGRADE_TMP="$(mktemp)"
+    tar -xOzf "$DIST_TAR" "$sysupgrade_member" > "$SYSUPGRADE_TMP"
     local keep_path
     for keep_path in /etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale; do
-        if ! tar -xOzf "$DIST_TAR" "$sysupgrade_member" | grep -qxF "$keep_path"; then
+        if ! grep -qxF "$keep_path" "$SYSUPGRADE_TMP"; then
             echo "ERROR: dist /etc/sysupgrade.conf is missing $keep_path" >&2
             exit 1
         fi
@@ -135,8 +188,6 @@ if [ ! -x "$APK_BIN" ]; then
 fi
 
 ROOTFS_WORK="$(sudo mktemp -d /tmp/u60-rootfs.XXXXXX)"
-cleanup() { sudo rm -rf "$ROOTFS_WORK"; }
-trap cleanup EXIT
 
 echo "==> [1/4] Extracting raw rootfs ($(du -h "$RAW_ROOTFS" | cut -f1))"
 sudo tar -xpzf "$RAW_ROOTFS" -C "$ROOTFS_WORK" --numeric-owner
@@ -164,6 +215,12 @@ for pkg in mitmcap-runtime luci-app-mitmcap; do
 done
 
 echo "==> [3/4] Enabling mitmcap init scripts (rootfs.mk-style rc.common enable)"
+# Run #6/#8 logged:
+#   procd.sh: line 54: .../var/lock/procd_mitmcap.lock: No such file or directory
+#   flock: 1000: Bad file descriptor
+# rc.common enable still created the rc.d symlinks, so those messages were
+# non-fatal, but creating the lock dirs keeps enable quiet and deterministic.
+ensure_rootfs_runtime_dirs "$ROOTFS_WORK"
 (
     cd "$ROOTFS_WORK" || exit 1
     for name in mitmcap mitmcap-wifi; do
@@ -174,7 +231,11 @@ echo "==> [3/4] Enabling mitmcap init scripts (rootfs.mk-style rc.common enable)
         echo "Enabled $name"
     done
 )
-if ! find "$ROOTFS_WORK/etc/rc.d" -maxdepth 1 -name 'S[0-9][0-9]mitmcap' | grep -q .; then
+mitmcap_start_links=()
+shopt -s nullglob
+mitmcap_start_links=("$ROOTFS_WORK/etc/rc.d"/S[0-9][0-9]mitmcap)
+shopt -u nullglob
+if [ "${#mitmcap_start_links[@]}" -eq 0 ]; then
     echo "ERROR: /etc/rc.d start symlink for mitmcap was not created" >&2
     exit 1
 fi
