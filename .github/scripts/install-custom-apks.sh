@@ -28,11 +28,94 @@
 #
 # Requires passwordless sudo (GitHub Actions runner) to preserve root
 # ownership and permissions inside the rootfs tarball.
+#
+# Set VERIFY_DIST_ONLY=1 to skip apk install and only check an already-built
+# dist tarball. Used by local/CI verification of the path-matching helpers.
 # ==============================================================================
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
+
+# scripts/package-installer.py writes universal-tarball members as
+# ./boot/..., ./bin/..., and ./rootfs/<rootfs-relative-path>. Accept an
+# optional leading ./ and an optional rootfs/ prefix so verification matches
+# that layout (and still works if a future packager drops either prefix).
+find_dist_member() {
+    local rel="${1#/}"
+    rel="${rel#./}"
+    local cand
+    for cand in "./rootfs/${rel}" "rootfs/${rel}" "./${rel}" "${rel}"; do
+        if printf '%s\n' "$DIST_LIST" | grep -qxF -- "$cand"; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+require_dist_path() {
+    local rel="$1"
+    if ! find_dist_member "$rel" >/dev/null; then
+        echo "ERROR: dist tarball is missing $rel" >&2
+        exit 1
+    fi
+}
+
+verify_dist_tarball() {
+    DIST_TAR="${DIST_TAR:-$REPO_ROOT/dist/u60pro-openwrt-25.12.6-universal.tar.gz}"
+    if [ ! -f "$DIST_TAR" ]; then
+        echo "ERROR: dist packager did not produce $DIST_TAR" >&2
+        exit 1
+    fi
+    echo "Verifying VPN keep-list, first-boot restore script, and LuCI VPN apps in the dist tarball:"
+    DIST_LIST="$(tar -tzf "$DIST_TAR")"
+    printf '%s\n' "$DIST_LIST" | grep -E 'etc/sysupgrade.conf|etc/uci-defaults/98-u60-vpn-sysupgrade-keep' || true
+
+    local sysupgrade_member
+    if ! sysupgrade_member="$(find_dist_member etc/sysupgrade.conf)"; then
+        echo "ERROR: dist tarball is missing etc/sysupgrade.conf" >&2
+        exit 1
+    fi
+    local keep_path
+    for keep_path in /etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale; do
+        if ! tar -xOzf "$DIST_TAR" "$sysupgrade_member" | grep -qxF "$keep_path"; then
+            echo "ERROR: dist /etc/sysupgrade.conf is missing $keep_path" >&2
+            exit 1
+        fi
+    done
+    require_dist_path etc/uci-defaults/98-u60-vpn-sysupgrade-keep
+
+    # Same LuCI/VPN files already checked on the extracted raw rootfs; confirm
+    # they survived packaging under the ./rootfs/ prefix.
+    local rel
+    for rel in \
+        usr/bin/zerotier-one \
+        usr/sbin/tailscale \
+        etc/init.d/zerotier \
+        etc/init.d/tailscale \
+        etc/config/zerotier \
+        etc/config/tailscale \
+        www/luci-static/resources/view/zerotier/config.js \
+        www/luci-static/resources/view/zerotier/interface.js \
+        www/luci-static/resources/view/tailscale.js \
+        usr/share/luci/menu.d/luci-app-zerotier.json \
+        usr/share/luci/menu.d/luci-app-tailscale-community.json \
+        usr/share/rpcd/acl.d/luci-app-zerotier.json \
+        usr/share/rpcd/acl.d/luci-app-tailscale-community.json \
+        usr/share/rpcd/ucode/tailscale.uc \
+        usr/lib/lua/luci/i18n/zerotier.zh-cn.lmo \
+        usr/lib/lua/luci/i18n/community.zh-cn.lmo
+    do
+        require_dist_path "$rel"
+    done
+}
+
+if [ "${VERIFY_DIST_ONLY:-}" = "1" ]; then
+    verify_dist_tarball
+    echo "==> Dist tarball verification passed."
+    exit 0
+fi
 
 RAW_ROOTFS="$REPO_ROOT/build/openwrt-25.12.6-stage5-raw-rootfs.tar.gz"
 APK_DIR="$REPO_ROOT/build/custom-apks"
@@ -146,34 +229,6 @@ python3 "$REPO_ROOT/scripts/package-installer.py"
 
 # Overlay files (sysupgrade keep-list + first-boot restore) are merged by the
 # packager, so check the published tarball rather than the raw OpenWrt rootfs.
-DIST_TAR="$REPO_ROOT/dist/u60pro-openwrt-25.12.6-universal.tar.gz"
-if [ ! -f "$DIST_TAR" ]; then
-    echo "ERROR: dist packager did not produce $DIST_TAR" >&2
-    exit 1
-fi
-echo "Verifying VPN keep-list and first-boot restore script in the dist tarball:"
-DIST_LIST="$(tar -tzf "$DIST_TAR")"
-printf '%s\n' "$DIST_LIST" | grep -E 'etc/sysupgrade.conf|etc/uci-defaults/98-u60-vpn-sysupgrade-keep' || true
-sysupgrade_member=""
-for cand in ./etc/sysupgrade.conf etc/sysupgrade.conf; do
-    if printf '%s\n' "$DIST_LIST" | grep -qx "$cand"; then
-        sysupgrade_member="$cand"
-        break
-    fi
-done
-if [ -z "$sysupgrade_member" ]; then
-    echo "ERROR: dist tarball is missing etc/sysupgrade.conf" >&2
-    exit 1
-fi
-for keep_path in /etc/zerotier /etc/tailscale /var/lib/tailscale /etc/config/zerotier /etc/config/tailscale; do
-    if ! tar -xOzf "$DIST_TAR" "$sysupgrade_member" | grep -qxF "$keep_path"; then
-        echo "ERROR: dist /etc/sysupgrade.conf is missing $keep_path" >&2
-        exit 1
-    fi
-done
-if ! printf '%s\n' "$DIST_LIST" | grep -Eq '(^|/)etc/uci-defaults/98-u60-vpn-sysupgrade-keep$'; then
-    echo "ERROR: dist tarball is missing etc/uci-defaults/98-u60-vpn-sysupgrade-keep" >&2
-    exit 1
-fi
+verify_dist_tarball
 
 echo "==> Custom apk packages installed and dist/ repackaged."
